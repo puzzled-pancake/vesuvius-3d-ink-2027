@@ -1,0 +1,335 @@
+{
+  "status": "PASS",
+  "violations": [],
+  "sources": {
+    "distill_9um_legal_bottom23": {
+      "total_cubes": 375,
+      "per_scroll": {
+        "PHerc0125": {
+          "count": 16,
+          "z_min": 1728,
+          "z_max": 13504,
+          "y_min": 1728,
+          "y_max": 5728,
+          "x_min": 1664,
+          "x_max": 6400,
+          "reserved_z_min": 13893,
+          "margin_below_reserved_vox": 389
+        },
+        "PHerc0191": {
+          "count": 17,
+          "z_min": 2528,
+          "z_max": 12352,
+          "y_min": 1728,
+          "y_max": 6880,
+          "x_min": 1728,
+          "x_max": 6816,
+          "reserved_z_min": 12651,
+          "margin_below_reserved_vox": 299
+        },
+        "PHerc0211": {
+          "count": 19,
+          "z_min": 1568,
+          "z_max": 11488,
+          "y_min": 2016,
+          "y_max": 6336,
+          "x_min": 1600,
+          "x_max": 5664,
+          "reserved_z_min": 12944,
+          "margin_below_reserved_vox": 1456
+        },
+        "PHerc0257": {
+          "count": 14,
+          "z_min": 1952,
+          "z_max": 12224,
+          "y_min": 1888,
+          "y_max": 6976,
+          "x_min": 2144,
+          "x_max": 6816,
+          "reserved_z_min": 12581,
+          "margin_below_reserved_vox": 357
+        },
+        "PHerc0268": {
+          "count": 16,
+          "z_min": 1440,
+          "z_max": 9440,
+          "y_min": 2208,
+          "y_max": 9664,
+          "x_min": 2496,
+          "x_max": 9952,
+          "reserved_z_min": 9888,
+          "margin_below_reserved_vox": 448
+        },
+        "PHerc0358": {
+          "count": 16,
+          "z_min": 1280,
+          "z_max": 9536,
+          "y_min": 1504,
+          "y_max": 6048,
+          "x_min": 1344,
+          "x_max": 5856,
+          "reserved_z_min": 9829,
+          "margin_below_reserved_vox": 293
+        },
+        "PHerc0800": {
+          "count": 17,
+          "z_min": 1984,
+          "z_max": 15904,
+          "y_min": 2016,
+          "y_max": 8000,
+          "x_min": 1888,
+          "x_max": 8320,
+          "reserved_z_min": 16198,
+          "margin_below_reserved_vox": 294
+        },
+        "PHerc0813": {
+          "count": 17,
+          "z_min": 1600,
+          "z_max": 11040,
+          "y_min": 1920,
+          "y_max": 6016,
+          "x_min": 1696,
+          "x_max": 6400,
+          "reserved_z_min": 11328,
+          "margin_below_reserved_vox": 288
+        },
+        "PHerc0826": {
+          "count": 19,
+          "z_min": 1568,
+          "z_max": 10912,
+          "y_min": 2944,
+          "y_max": 6336,
+          "x_min": 1472,
+          "x_max": 6624,
+          "reserved_z_min": 11280,
+          "margin_below_reserved_vox": 368
+        },
+        "PHerc1203": {
+          "count": 16,
+          "z_min": 1568,
+          "z_max": 12352,
+          "y_min": 1504,
+          "y_max": 5056,
+          "x_min": 1152,
+          "x_max": 5536,
+          "reserved_z_min": 12651,
+          "margin_below_reserved_vox": 299
+        },
+        "PHerc1218": {
+          "count": 18,
+          "z_min": 3040,
+          "z_max": 15200,
+          "y_min": 1824,
+          "y_max": 5664,
+          "x_min": 1504,
+          "x_max": 5888,
+          "reserved_z_min": 15498,
+          "margin_below_reserved_vox": 298
+        },
+        "PHerc1447": {
+          "count": 16,
+          "z_min": 2112,
+          "z_max": 13792,
+          "y_min": 1664,
+          "y_max": 6560,
+          "x_min": 1280,
+          "x_max": 6272,
+          "reserved_z_min": 16198,
+          "margin_below_reserved_vox": 2406
+        },
+        "PHerc1545": {
+          "count": 19,
+          "z_min": 1696,
+          "z_max": 11936,
+          "y_min": 1152,
+          "y_max": 5568,
+          "x_min": 1728,
+          "x_max": 5664,
+          "reserved_z_min": 13974,
+          "margin_below_reserved_vox": 2038
+        },
+        "PHerc0139": {
+          "count": 17,
+          "z_min": 4192,
+          "z_max": 20544,
+          "y_min": 1440,
+          "y_max": 5088,
+          "x_min": 1120,
+          "x_max": 4928
+        },
+        "PHerc0846A": {
+          "count": 12,
+          "z_min": 1568,
+          "z_max": 11776,
+          "y_min": 1888,
+          "y_max": 5984,
+          "x_min": 1792,
+          "x_max": 5984
+        },
+        "PHerc0846B": {
+          "count": 18,
+          "z_min": 1120,
+          "z_max": 13280,
+          "y_min": 1504,
+          "y_max": 6240,
+          "x_min": 896,
+          "x_max": 5888
+        },
+        "PHerc0175A": {
+          "count": 17,
+          "z_min": 2592,
+          "z_max": 12608,
+          "y_min": 2688,
+          "y_max": 7232,
+          "x_min": 1472,
+          "x_max": 7360
+        },
+        "PHerc0175B": {
+          "count": 19,
+          "z_min": 3360,
+          "z_max": 15712,
+          "y_min": 2144,
+          "y_max": 7520,
+          "x_min": 1568,
+          "x_max": 8288
+        },
+        "PHerc0483A": {
+          "count": 18,
+          "z_min": 2816,
+          "z_max": 15744,
+          "y_min": 2656,
+          "y_max": 7520,
+          "x_min": 1376,
+          "x_max": 7008
+        },
+        "PHerc0483B": {
+          "count": 15,
+          "z_min": 960,
+          "z_max": 11456,
+          "y_min": 1472,
+          "y_max": 6752,
+          "x_min": 1344,
+          "x_max": 6944
+        },
+        "PHerc0490A": {
+          "count": 16,
+          "z_min": 960,
+          "z_max": 10240,
+          "y_min": 1664,
+          "y_max": 7616,
+          "x_min": 1696,
+          "x_max": 7328
+        },
+        "PHerc0490B": {
+          "count": 17,
+          "z_min": 1440,
+          "z_max": 10592,
+          "y_min": 1344,
+          "y_max": 6560,
+          "x_min": 1728,
+          "x_max": 7072
+        },
+        "PHerc0814": {
+          "count": 6,
+          "z_min": 1568,
+          "z_max": 15392,
+          "y_min": 2048,
+          "y_max": 4512,
+          "x_min": 1344,
+          "x_max": 4640
+        }
+      }
+    },
+    "stos_l2_human_scribbles": {
+      "total_cubes": 189,
+      "per_scroll": {
+        "PHerc1667": {
+          "count": 48,
+          "z_min": 880,
+          "z_max": 7065,
+          "y_min": 813,
+          "y_max": 2696,
+          "x_min": 810,
+          "x_max": 2872
+        },
+        "PHerc0139": {
+          "count": 48,
+          "z_min": 2827,
+          "z_max": 5073,
+          "y_min": 2114,
+          "y_max": 4416,
+          "x_min": 1921,
+          "x_max": 4745
+        },
+        "PHercParis4": {
+          "count": 48,
+          "z_min": 7266,
+          "z_max": 16253,
+          "y_min": 1589,
+          "y_max": 5807,
+          "x_min": 2088,
+          "x_max": 5567
+        },
+        "PHerc0814": {
+          "count": 25,
+          "z_min": 2301,
+          "z_max": 3835,
+          "y_min": 2753,
+          "y_max": 3874,
+          "x_min": 2922,
+          "x_max": 4500
+        },
+        "PHerc0009B": {
+          "count": 13,
+          "z_min": 5271,
+          "z_max": 6872,
+          "y_min": 3698,
+          "y_max": 4179,
+          "x_min": 3103,
+          "x_max": 5522
+        },
+        "PHerc0500P2": {
+          "count": 7,
+          "z_min": 4398,
+          "z_max": 4973,
+          "y_min": 2189,
+          "y_max": 2545,
+          "x_min": 1463,
+          "x_max": 2631
+        }
+      }
+    },
+    "truemesh_v5_legal_113_116": {
+      "total_cubes": 313,
+      "per_scroll": {
+        "PHerc1447": {
+          "count": 160,
+          "z_min": 11013,
+          "z_max": 14976,
+          "y_min": 2150,
+          "y_max": 4517,
+          "x_min": 2246,
+          "x_max": 5468,
+          "reserved_z_min": 16198,
+          "margin_below_reserved_vox": 1222
+        },
+        "PHerc0814": {
+          "count": 153,
+          "z_min": 1692,
+          "z_max": 5058,
+          "y_min": 1428,
+          "y_max": 4527,
+          "x_min": 1098,
+          "x_max": 4429
+        }
+      }
+    }
+  },
+  "whitelisted_components": [
+    "scrollprize/dinovol_ps8_9.6um_101626 (explicitly whitelisted DINOVOL HF checkpoint)",
+    "scrollprize/surface_m7_nnunet (explicitly whitelisted Apache-2.0)",
+    "ruiconte/argus-v3 (MIT, trained only on reader-v2-labels + non-reserved 2.4um scrolls)",
+    "DomRusso2/reader-v4 & reader-v3 (MIT, explicitly whitelisted)",
+    "scrollprize/stos_ink_labels.parquet (non-reserved 6 scrolls: PHerc1667, 0139, Paris4, 0814, 0009B, 0500P2)"
+  ]
+}

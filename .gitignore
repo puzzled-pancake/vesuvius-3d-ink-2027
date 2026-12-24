@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+checkpoints/
+data/
+runs/
+cache/
+eval_outputs/
+*.zarr/
+*.pt
+!pillar2/init_ink32_human.pt
+*.pth
+.DS_Store
