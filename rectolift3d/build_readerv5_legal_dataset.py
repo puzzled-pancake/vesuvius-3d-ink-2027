@@ -171,8 +171,10 @@ def extract_sv_patches(
                 a = a[..., 0]
             if b.ndim == 3:
                 b = b[..., 0]
-            ink_soft = np.clip(0.60 * area_resize_2d(a, (H, W)) / 255.0 + 0.40 * area_resize_2d(b, (H, W)) / 255.0, 0.0, 1.0)
-            pos_th, neg_th = 0.58, 0.18
+            raw_blend = 0.60 * area_resize_2d(a, (H, W)) / 255.0 + 0.40 * area_resize_2d(b, (H, W)) / 255.0
+            # reader-v4 has a label-smoothed blank floor around ~0.20-0.25 -> rescale cleanly to [0, 1]
+            ink_soft = np.clip((raw_blend - 0.22) / 0.62, 0.0, 1.0)
+            pos_th, neg_th = 0.52, 0.18
             ora_tag = "argus-v3+reader-v4"
 
         # Find ink-rich + blank 384x384 tiles
@@ -268,7 +270,7 @@ def main() -> None:
     specs = [
         ("PHerc0139", "9.362um-1.2m-113keV-volume-20250728140407.zarr", "superres_2p4", None, False, None, None, 30, 24, 560),
         ("PHerc0814", "9.362um-1.2m-113keV-volume-20250804134230.zarr", "superres_2p4", None, False, None, None, 19, 18, 320),
-        ("PHerc1447", "8.64um-1.2m-116keV-volume-20250521151220.zarr", "argus_r4", "20250521151220-8.64um.tifxyz", True, 16198, 15700, 24, 20, 360),
+        ("PHerc1447", "8.64um-1.2m-116keV-volume-20250521151220.zarr", "argus_r4", "20250521151220-8.64um.tifxyz", True, 16198, 15700, 24, 55, 360),
     ]
     for sc, sv_suf, om, msuf, is_gp, rz, zmax, msegs, pps, tot in specs:
         extract_sv_patches(
