@@ -268,6 +268,8 @@ class SparsePointDataset:
         for m in stos_metas:
             fp = Path(m["file"])
             if not fp.exists():
+                fp = stos_manifest.parent / fp.name
+            if not fp.exists():
                 continue
             d = np.load(fp)
             ct, pr, cf = d["ct"], d["prob"], d["conf"]
@@ -299,6 +301,8 @@ class SparsePointDataset:
             if dbg.get("picked") == "BLEND" or tsnr < min_snr or emax < 400.0 or mp < 0.78:
                 continue
             fp = Path(m["file"])
+            if not fp.exists():
+                fp = distill_manifest.parent / fp.name
             if not fp.exists():
                 continue
             d = np.load(fp)

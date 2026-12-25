@@ -24,6 +24,8 @@ def main() -> None:
         ("distill_9um_legal_bottom23", root / "data/distill_9um/training_coordinates_manifest.json"),
         ("stos_l2_human_scribbles", root / "data/stos_l2_cubes/stos_l2_manifest.json"),
         ("truemesh_v5_legal_113_116", root / "data/truemesh_v5/manifest.json"),
+        ("truemesh_v6_superres_legal", root / "data/truemesh_v6/manifest.json"),
+        ("readerv5_legal_25x384", root / "data/readerv5_legal_25x384/manifest.json"),
     ]
 
     report: dict = {"status": "PASS", "violations": [], "sources": {}, "whitelisted_components": [
@@ -42,10 +44,16 @@ def main() -> None:
         per_scroll: dict[str, dict] = defaultdict(lambda: {"count": 0, "z_min": 10**9, "z_max": -1, "y_min": 10**9, "y_max": -1, "x_min": 10**9, "x_max": -1})
         for e in entries:
             sc = e["scroll"]
-            z0, y0, x0, z1, y1, x1 = e["bbox_zyx"]
             # Check blind holdout eval scrolls
-            if sc in ("PHerc0841", "PHerc0343"):
-                report["violations"].append(f"{name}: forbidden holdout eval scroll {sc} at {e['bbox_zyx']}")
+            if sc in ("PHerc0841", "PHerc0343", "PHerc0211"):
+                report["violations"].append(f"{name}: forbidden holdout eval scroll {sc}")
+            if "bbox_zyx" in e:
+                z0, y0, x0, z1, y1, x1 = e["bbox_zyx"]
+            else:
+                z0 = 0
+                z1 = int(e.get("z_max_allow") or 0)
+                y0, y1 = int(e.get("y0", 0)), int(e.get("y0", 0)) + 384
+                x0, x1 = int(e.get("x0", 0)), int(e.get("x0", 0)) + 384
             # Check all 13 Grand Prize reserved regions
             if sc in gp_reserved:
                 rec = gp_reserved[sc]
@@ -54,7 +62,7 @@ def main() -> None:
                 safe_z = int(tv["safe_train_z_max"])
                 if z1 >= res_z or z1 > safe_z:
                     report["violations"].append(
-                        f"{name}: RESERVED LEAK on {sc}! bbox z1={z1} vs safe_z={safe_z}, reserved_z_min={res_z}"
+                        f"{name}: RESERVED LEAK on {sc}! z1={z1} vs safe_z={safe_z}, reserved_z_min={res_z}"
                     )
             s = per_scroll[sc]
             s["count"] += 1

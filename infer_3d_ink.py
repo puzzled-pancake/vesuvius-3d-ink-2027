@@ -351,6 +351,10 @@ def main() -> None:
     ap.add_argument("--hole-w1", type=float, default=0.05)
     ap.add_argument("--valley-w1", type=float, default=0.85)
     ap.add_argument("--valley-damp", type=float, default=0.12)
+    ap.add_argument("--voronoi-power", type=float, default=0.0, help="Optional intra-wrap Voronoi sheet peak sharpening (e.g. 1.2)")
+    ap.add_argument("--reader-v5-ckpt", type=str, default=None, help="Optional clean-room ReaderV5-Legal checkpoint")
+    ap.add_argument("--reader-v5-weight", type=float, default=0.45)
+    ap.add_argument("--reader-v5-focus-sigma", type=float, default=2.2)
     ap.add_argument("--umbilicus", type=str, default=None)
     ap.add_argument("--step", type=int, default=128, help="Crop tiling stride (voxels)")
     ap.add_argument("--tile-yx", type=int, default=1024, help="Streaming macro-column size in Y,X")
@@ -397,6 +401,10 @@ def main() -> None:
                 poisson_max_shift=48.0,
                 depth_shift_eval=(-1, 1),
                 gate_mode="soft_tol",
+                reader_v5_ckpt=args.reader_v5_ckpt,
+                reader_v5_weight=args.reader_v5_weight,
+                reader_v5_focus_sigma=args.reader_v5_focus_sigma,
+                voronoi_power=args.voronoi_power,
                 tta_flips=False,
                 compile_models=True,
             )
