@@ -13,6 +13,7 @@ so `train_readerv5_legal.py` can inject smooth synthetic +-3.5 voxel peel warps 
 """
 from __future__ import annotations
 
+import argparse
 import json
 import time
 import urllib.request
@@ -24,8 +25,16 @@ import tifffile
 import torch
 import torch.nn.functional as F
 
-from vc_reader import tifxyz
-from vesuvius.ink_detection.volume_io import open_volume
+try:
+    from vesuvius.ink_detection.volume_io import open_volume
+except Exception:
+    import zarr
+
+    def open_volume(path: str | Path, resolution: int | str = 0, **kwargs):
+        src = str(path).rstrip("/")
+        store = zarr.storage.FsspecStore.from_url(src) if "://" in src else src
+        grp = zarr.open_group(store=store, mode="r")
+        return grp[str(resolution)] if str(resolution) in grp else grp
 
 S3 = "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/"
 NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
@@ -239,13 +248,19 @@ def extract_sv_patches(
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out-dir", type=Path, default=Path("/home/davidb/.gemini/antigravity/scratch/vesuvius/data/readerv5_legal_25x384"))
+    ap.add_argument("--dl-root", type=Path, default=Path("/home/davidb/.gemini/antigravity/scratch/vesuvius/data/truemesh_v6/_raw_segments"))
+    ap.add_argument("--cache-dir", type=str, default="/home/davidb/.gemini/antigravity/scratch/vesuvius/cache")
+    args = ap.parse_args()
+
     t0 = time.perf_counter()
     rng = np.random.default_rng(202708)
-    out_dir = Path("/home/davidb/.gemini/antigravity/scratch/vesuvius/data/readerv5_legal_25x384")
-    dl_root = Path("/home/davidb/.gemini/antigravity/scratch/vesuvius/data/truemesh_v6/_raw_segments")
+    out_dir = args.out_dir
+    dl_root = args.dl_root
     out_dir.mkdir(parents=True, exist_ok=True)
     dl_root.mkdir(parents=True, exist_ok=True)
-    cache = "/home/davidb/.gemini/antigravity/scratch/vesuvius/cache"
+    cache = args.cache_dir
 
     man_path = out_dir / "manifest.json"
     manifest = json.loads(man_path.read_text()) if man_path.exists() else []
