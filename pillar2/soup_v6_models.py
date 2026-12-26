@@ -27,13 +27,13 @@ from pillar2.val_bundle import BundledBlindValidator
 
 
 def composite(m8: dict[str, float], m3: dict[str, float]) -> float:
+    # Select strictly on truly zero-ink-label unseen PHerc0343 (116 keV) ONLY —
+    # teacher_305k.pt pretraining included PHerc0841 S3 ink-labels, so m8 is diagnostic only!
     return (
-        1.0 * m8["auc113"]
-        + 0.65 * m8["ap113"]
-        - 0.65 * m8["bl113"]
-        + 1.0 * m3["auc116"]
-        + 0.55 * m3["corr116"]
-        - 0.65 * m3["bl116"]
+        1.0 * m3["auc116"]
+        + 0.50 * m3["auc116_s3"]
+        + 0.70 * m3["corr116"]
+        - 0.90 * m3["bl116"]
     )
 
 
@@ -71,6 +71,9 @@ def blend_wise_ft(
         if k.startswith("dense_res."):
             # Base & v4 have zero dense_res -> scale final projection by w6, preserve hidden layer!
             out[k] = (v6.float() * w6).to(v6.dtype) if k.startswith("dense_res.2.") else v6.clone()
+        elif k.startswith("trunk_res."):
+            # Base & v4 have zero trunk_res (linear 256->1) -> exact linear interpolation = w6 * v6!
+            out[k] = (v6.float() * w6).to(v6.dtype)
         elif k in sd_base and (sd_v4 is None or k in sd_v4):
             acc = w0 * sd_base[k].float() + w6 * v6.float()
             if sd_v4 is not None and w4 > 0.0:
@@ -107,12 +110,14 @@ def main() -> None:
     assert loaded, "No valid v6 checkpoints found!"
 
     # Build exact zero-shot base anchor (teacher_305k + init_ink32_human)
+    has_trunk = any("trunk_res." in k for k in loaded[0][1])
     model = DinoVolDirect3D(
         dinovol_ckpt=args.dinovol_ckpt,
         init_ink32_path=args.init_ink32,
         unfreeze_last_blocks=0,
         unfreeze_dense_head=False,
         use_dense_res=True,
+        use_trunk_res=has_trunk,
         device=device,
     ).to(device).eval()
     sd_base = copy.deepcopy({k: v.cpu() for k, v in model.state_dict().items()})

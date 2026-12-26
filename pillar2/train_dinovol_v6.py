@@ -37,21 +37,40 @@ try:
 except Exception:
     BlindPHerc0343Validator = BlindPHerc0841Validator = None
 
-RESERVED_GP_Z_MIN: dict[str, int] = {
-    "PHerc0022": 10040,
-    "PHerc0145": 11695,
-    "PHerc0172": 13173,
-    "PHerc0211": 10433,
-    "PHerc0229": 12266,
-    "PHerc0332": 16560,
-    "PHerc0343": 14666,
-    "PHerc0362": 11791,
-    "PHerc1334": 15284,
+_DEFAULT_RESERVED_GP_Z_MIN: dict[str, int] = {
+    "PHerc0125": 13893,
+    "PHerc0191": 12651,
+    "PHerc0211": 12944,
+    "PHerc0257": 12581,
+    "PHerc0268": 9888,
+    "PHerc0358": 9829,
+    "PHerc0800": 16198,
+    "PHerc0813": 11328,
+    "PHerc0826": 11280,
+    "PHerc1203": 12651,
+    "PHerc1218": 15498,
     "PHerc1447": 16198,
-    "PHerc1457": 13633,
-    "PHerc1537": 12362,
-    "PHerc1725": 12985,
+    "PHerc1545": 13974,
 }
+
+
+def _load_reserved_gp_z_min() -> dict[str, int]:
+    out = dict(_DEFAULT_RESERVED_GP_Z_MIN)
+    reg_p = REPO_ROOT / "scroll_registry.json"
+    if reg_p.exists():
+        try:
+            reg = json.loads(reg_p.read_text())
+            for sc, info in reg.items():
+                if info.get("is_grand_prize_reserved"):
+                    rzs = [int(v["reserved_z_min"]) for v in info.get("volumes", []) if v.get("reserved_z_min")]
+                    if rzs:
+                        out[sc] = min(rzs)
+        except Exception:
+            pass
+    return out
+
+
+RESERVED_GP_Z_MIN: dict[str, int] = _load_reserved_gp_z_min()
 HOLDOUT_SCROLLS = {"PHerc0343", "PHerc0841", "PHerc0211"}
 
 
@@ -60,8 +79,10 @@ def _augment_ct_pts_nrm(
     pts_list: list[np.ndarray],
     nrm_list: list[np.ndarray],
     rng: np.random.Generator,
+    *,
+    scale_jitter_p: float = 0.0,
 ) -> tuple[np.ndarray, list[np.ndarray], list[np.ndarray]]:
-    """Exact 48-element 3D octahedral symmetry plus cross-energy photometric jitter."""
+    """Exact 48-element 3D octahedral symmetry + optional isotropic 3D scale jitter + photometric jitter."""
     S = ct.shape[0]
     perm = rng.permutation(3)
     ct = np.transpose(ct, perm)
@@ -74,6 +95,17 @@ def _augment_ct_pts_nrm(
                 p[:, ax] = (S - 1.0) - p[:, ax]
             for n in nrm_out:
                 n[:, ax] = -n[:, ax]
+
+    if scale_jitter_p > 0.0 and rng.random() < scale_jitter_p:
+        sc = float(rng.uniform(0.88, 1.12))
+        c = 0.5 * (S - 1.0)
+        lin = torch.linspace(-1.0 / sc, 1.0 / sc, S, dtype=torch.float32)
+        gz, gy, gx = torch.meshgrid(lin, lin, lin, indexing="ij")
+        grid = torch.stack([gx, gy, gz], dim=-1)[None]
+        ct_t = torch.from_numpy(np.ascontiguousarray(ct, dtype=np.float32))[None, None]
+        ct = F.grid_sample(ct_t, grid, mode="bilinear", padding_mode="border", align_corners=True)[0, 0].numpy()
+        for p in pts_out:
+            p[:] = np.clip(c + (p - c) * sc, 1.0, S - 2.0)
 
     if rng.random() < 0.85:
         gain = float(rng.uniform(0.75, 1.28))
@@ -114,7 +146,14 @@ class Unified30ScrollV6Dataset:
         truemesh_v5_manifest: Path,
         distill_manifest: Path,
         stos_manifest: Path,
+        *,
+        scale_jitter_p: float = 0.0,
+        p113_sr_frac: float = 0.32,
+        p116_frac: float = 0.28,
     ) -> None:
+        self.scale_jitter_p = float(scale_jitter_p)
+        self.p113_sr_frac = float(p113_sr_frac)
+        self.p116_frac = float(p116_frac)
         self.v4_ds = SparsePointDataset(
             stos_manifest, distill_manifest, min_snr=3.5, bleed_neg_frac=0.28, w_116_mult=3.0
         )
@@ -182,10 +221,17 @@ class Unified30ScrollV6Dataset:
         w113 = np.array([1.0 / math.sqrt(max(1, sc113[x["scroll"]])) for x in self.tm113_sr_items], dtype=np.float64)
         self.tm113_probs = w113 / max(1e-12, w113.sum()) if len(w113) > 0 else np.array([], dtype=np.float64)
 
+        sc116 = Counter(x["scroll"] for x in self.tm116_items)
+        w116 = np.array(
+            [(1.5 if x["is_superres"] else 1.0) / math.sqrt(max(1, sc116[x["scroll"]])) for x in self.tm116_items],
+            dtype=np.float64,
+        )
+        self.tm116_probs = w116 / max(1e-12, w116.sum()) if len(w116) > 0 else np.array([], dtype=np.float64)
+
         print(
             f"Loaded Unified30ScrollV6Dataset:\n"
             f"  tm113_sr={len(self.tm113_sr_items)} {dict(sc113)}\n"
-            f"  tm116={len(self.tm116_items)} (PHerc1447 legal z1<16198)\n"
+            f"  tm116={len(self.tm116_items)} {dict(sc116)} (superres={sum(1 for x in self.tm116_items if x['is_superres'])})\n"
             f"  tm54_sr={len(self.tm54_sr_items)} (PHercParis4 super-res)\n"
             f"  distill23={len(self.v4_ds.dist_items)} | human_stos={len(self.v4_ds.human_items)}",
             flush=True,
@@ -233,9 +279,10 @@ class Unified30ScrollV6Dataset:
                 return a[m]
             return (a[m], *[e[m] for e in extras])
 
+        neg_pad = 8.0 if self.scale_jitter_p > 0.0 else 4.0
         pos, nrm, pprob = _crop_pts(item["pos_pts"], 9.0, (item["pos_nrm"], item["pos_prob"]))
-        neg_r = _crop_pts(item["neg_recto"], 4.0)
-        neg_c = _crop_pts(item["neg_crack"], 4.0)
+        neg_r = _crop_pts(item["neg_recto"], neg_pad)
+        neg_c = _crop_pts(item["neg_crack"], neg_pad)
 
         n_pos = int(round(n_pts * 1280 / 3072))
         n_pair = int(round(n_pts * 384 / 3072))
@@ -289,7 +336,7 @@ class Unified30ScrollV6Dataset:
             pts[cur : cur + n_crk] = neg_r[rng.choice(len(neg_r), n_crk, replace=(len(neg_r) < n_crk))]
             w[cur : cur + n_crk] = 1.0
 
-        ct_a, [pts_a], _ = _augment_ct_pts_nrm(ct_c, [pts], [], rng)
+        ct_a, [pts_a], _ = _augment_ct_pts_nrm(ct_c, [pts], [], rng, scale_jitter_p=self.scale_jitter_p)
         return {"ct": ct_a, "pts": pts_a, "y": y, "w": w, "pair_mask": pair_mask}
 
     def sample_batch(self, batch_size: int, crop_size: int, n_pts: int, rng: np.random.Generator) -> dict[str, torch.Tensor]:
@@ -298,15 +345,19 @@ class Unified30ScrollV6Dataset:
         has_54 = len(self.tm54_sr_items) > 0
         has_dist = len(self.v4_ds.dist_items) > 0
         has_human = len(self.v4_ds.human_items) > 0
+        c1 = self.p113_sr_frac if has_54 else min(0.60, self.p113_sr_frac + 0.08)
+        c2 = c1 + (0.06 if has_54 else 0.0)
+        c3 = c2 + self.p116_frac
+        c4 = min(0.92, c3 + 0.20)
         for _ in range(batch_size):
             r = rng.random()
-            if r < (0.32 if has_54 else 0.40) and self.tm113_sr_items:
+            if r < c1 and self.tm113_sr_items:
                 s = self._sample_truemesh_balanced(self.tm113_sr_items, self.tm113_probs, crop_size, n_pts, rng)
-            elif has_54 and r < 0.40:
+            elif has_54 and r < c2:
                 s = self._sample_truemesh_balanced(self.tm54_sr_items, None, crop_size, n_pts, rng)
-            elif r < 0.68 and self.tm116_items:
-                s = self._sample_truemesh_balanced(self.tm116_items, None, crop_size, n_pts, rng)
-            elif r < 0.88 and has_dist:
+            elif r < c3 and self.tm116_items:
+                s = self._sample_truemesh_balanced(self.tm116_items, self.tm116_probs, crop_size, n_pts, rng)
+            elif r < c4 and has_dist:
                 b1 = self.v4_ds.sample_batch(1, crop_size, n_pts, rng, human_mix=0.0)
                 s = {
                     "ct": b1["ct"][0, 0].numpy(),
@@ -353,6 +404,10 @@ def main() -> None:
     ap.add_argument("--n-pts", type=int, default=3072)
     ap.add_argument("--unfreeze-last-blocks", type=int, default=8)
     ap.add_argument("--unfreeze-stem", action="store_true")
+    ap.add_argument("--use-trunk-res", action="store_true", help="Zero-init 256d pre-L2-norm trunk residual tap")
+    ap.add_argument("--scale-jitter-p", type=float, default=0.35, help="3D isotropic scale jitter prob [0.88, 1.12]")
+    ap.add_argument("--p113-sr-frac", type=float, default=0.32, help="Sampling share for 113 keV 2.4um super-res cubes")
+    ap.add_argument("--p116-frac", type=float, default=0.28, help="Sampling share for 116 keV true-mesh cubes")
     ap.add_argument("--lr-head", type=float, default=1.4e-4)
     ap.add_argument("--lr-backbone", type=float, default=1.0e-5)
     ap.add_argument("--l2sp-lambda", type=float, default=3000.0)
@@ -363,6 +418,7 @@ def main() -> None:
     ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--hf-repo", type=str, default="")
     ap.add_argument("--hf-name", type=str, default="dinovol_v6_h100_best.pt")
+    ap.add_argument("--resume", type=Path, default=None, help="Optional checkpoint (latest.pt / best.pt / ema_step*.pt) to resume from")
     ap.add_argument("--seed", type=int, default=2027)
     args = ap.parse_args()
 
@@ -377,6 +433,9 @@ def main() -> None:
         args.truemesh_v5_manifest,
         args.distill_manifest,
         args.stos_manifest,
+        scale_jitter_p=args.scale_jitter_p,
+        p113_sr_frac=args.p113_sr_frac,
+        p116_frac=args.p116_frac,
     )
     if args.val_bundle is not None and args.val_bundle.exists():
         v841 = BundledBlindValidator(args.val_bundle, "v841")
@@ -393,15 +452,19 @@ def main() -> None:
         unfreeze_stem=args.unfreeze_stem,
         unfreeze_dense_head=True,
         use_dense_res=True,
+        use_trunk_res=args.use_trunk_res,
         device=device,
     ).to(device)
 
     sp_anchor: list[tuple[nn.Parameter, torch.Tensor]] = []
-    head_params, bb_params = [], []
+    head_params, bb_params, stem_params = [], [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if name.startswith("backbone."):
+        if name.startswith("backbone.down_projection."):
+            stem_params.append(p)
+            sp_anchor.append((p, p.detach().clone()))
+        elif name.startswith("backbone."):
             bb_params.append(p)
             sp_anchor.append((p, p.detach().clone()))
         elif name.startswith("dense_head."):
@@ -414,25 +477,57 @@ def main() -> None:
     param_groups = [{"params": head_params, "lr": args.lr_head, "base_lr": args.lr_head}]
     if bb_params:
         param_groups.append({"params": bb_params, "lr": args.lr_backbone, "base_lr": args.lr_backbone})
+    if stem_params:
+        stem_lr = args.lr_backbone * 0.30
+        param_groups.append({"params": stem_params, "lr": stem_lr, "base_lr": stem_lr})
     opt = torch.optim.AdamW(param_groups, weight_decay=0.01, fused=True)
 
+    start_step = 0
+    best_score = -1e9
+    if args.resume is not None and args.resume.exists():
+        rck = torch.load(args.resume, map_location="cpu", weights_only=False)
+        msd = rck.get("model", rck.get("ema"))
+        esd = rck.get("ema", msd)
+        model.load_state_dict(msd, strict=True)
+        ema_model.load_state_dict(esd, strict=True)
+        if "opt" in rck:
+            try:
+                opt.load_state_dict(rck["opt"])
+                for pg, orig in zip(opt.param_groups, param_groups):
+                    pg.setdefault("base_lr", orig["base_lr"])
+            except Exception as e:
+                print(f"[RESUME WARN] Could not load optimizer state ({e}); continuing with fresh AdamW", flush=True)
+        start_step = int(rck.get("step", 0))
+        if "clean_best_score" in rck:
+            best_score = float(rck["clean_best_score"])
+        elif "val" in rck and "auc116" in rck["val"]:
+            v0 = rck["val"]
+            best_score = (
+                1.0 * v0["auc116"]
+                + 0.50 * v0.get("auc116_s3", v0["auc116"])
+                + 0.70 * v0.get("corr116", 0.0)
+                - 0.90 * v0.get("bl116", 0.0)
+            )
+        print(f"[RESUME] Loaded {args.resume} at step={start_step} (clean_best_score={best_score:.4f})", flush=True)
+
     print(
-        f"DinoVolDirect-3D v6 (seed={args.seed}) | unfreeze={args.unfreeze_last_blocks} stem={args.unfreeze_stem} | "
-        f"head={sum(p.numel() for p in head_params)/1e6:.3f}M | bb={sum(p.numel() for p in bb_params)/1e6:.3f}M | "
-        f"bs={args.batch_size}x{args.grad_accum} | n_pts={args.n_pts}",
+        f"DinoVolDirect-3D v6.2 (seed={args.seed}) | unfreeze={args.unfreeze_last_blocks} stem={args.unfreeze_stem} trunk_res={args.use_trunk_res} scale_p={args.scale_jitter_p} | "
+        f"head={sum(p.numel() for p in head_params)/1e6:.3f}M | bb={sum(p.numel() for p in bb_params)/1e6:.3f}M | stem={sum(p.numel() for p in stem_params)/1e6:.3f}M | "
+        f"bs={args.batch_size}x{args.grad_accum} | n_pts={args.n_pts} | start_step={start_step}",
         flush=True,
     )
 
-    m8 = evaluate_direct(ema_model, v841, is_116=False, crop_size=args.crop_size, device=device, save_png=args.run_dir / "val_0841_step000000.png")
-    m3 = evaluate_direct(ema_model, v343, is_116=True, crop_size=args.crop_size, device=device, save_png=args.run_dir / "val_0343_step000000.png")
-    print(f"=== VAL step 0 (INIT): { {**m8, **m3} } ===", flush=True)
+    if start_step == 0:
+        m8 = evaluate_direct(ema_model, v841, is_116=False, crop_size=args.crop_size, device=device, save_png=args.run_dir / "val_0841_step000000.png")
+        m3 = evaluate_direct(ema_model, v343, is_116=True, crop_size=args.crop_size, device=device, save_png=args.run_dir / "val_0343_step000000.png")
+        print(f"=== VAL step 0 (INIT): { {**m8, **m3} } ===", flush=True)
 
     n_workers = 4
     qs: list[queue.Queue[dict[str, torch.Tensor]]] = [queue.Queue(maxsize=2) for _ in range(n_workers)]
     stop_ev = threading.Event()
 
     def _worker(wid: int) -> None:
-        w_rng = np.random.default_rng(args.seed + 2600 + wid * 997)
+        w_rng = np.random.default_rng(args.seed + 2600 + wid * 997 + start_step * 17)
         while not stop_ev.is_set():
             b = ds.sample_batch(args.batch_size, args.crop_size, args.n_pts, w_rng)
             while not stop_ev.is_set():
@@ -446,13 +541,12 @@ def main() -> None:
         threading.Thread(target=_worker, args=(wid,), daemon=True).start()
 
     t0 = time.perf_counter()
-    best_score = -1e9
     log_path = args.run_dir / "train_log.jsonl"
     micro_idx = 0
     n_pos = int(round(args.n_pts * 1280 / 3072))
     n_pair = int(round(args.n_pts * 384 / 3072))
 
-    for step in range(1, args.steps + 1):
+    for step in range(start_step + 1, args.steps + 1):
         if step <= 150:
             lr_mult = step / 150.0
         else:
@@ -529,24 +623,27 @@ def main() -> None:
                 save_png=args.run_dir / f"val_0343_step{step:06d}.png",
             )
             vm = {**m8, **m3}
+            # Strictly select best.pt on truly zero-ink-label unseen PHerc0343 (116 keV) ONLY —
+            # teacher_305k.pt pretraining included PHerc0841 S3 ink-labels, so m8 is diagnostic only!
             score = (
-                1.0 * m8["auc113"]
-                + 0.65 * m8["ap113"]
-                - 0.85 * m8["bl113"]
-                + 1.0 * m3["auc116"]
-                + 0.55 * m3["corr116"]
-                - 0.85 * m3["bl116"]
+                1.0 * m3["auc116"]
+                + 0.50 * m3["auc116_s3"]
+                + 0.70 * m3["corr116"]
+                - 0.90 * m3["bl116"]
             )
-            print(f"=== VAL step {step}: {vm} | composite={score:.4f} (best={best_score:.4f}) ===", flush=True)
+            print(f"=== VAL step {step}: {vm} | clean_score_0343={score:.4f} (best={best_score:.4f}) ===", flush=True)
             ckpt = {
                 "step": step,
                 "seed": args.seed,
+                "best_score": max(best_score, score),
+                "clean_best_score": max(best_score, score),
                 "arch": "dinovol_v6_superres30s_96d",
                 "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
                 "val": vm,
                 "ema": ema_model.state_dict(),
             }
             torch.save(ckpt, args.run_dir / f"ema_step{step:05d}.pt")
+            torch.save({**ckpt, "model": model.state_dict(), "opt": opt.state_dict()}, args.run_dir / "latest.pt")
             if score > best_score:
                 best_score = score
                 best_p = args.run_dir / "best.pt"

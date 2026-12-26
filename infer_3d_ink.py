@@ -1,16 +1,19 @@
 """Prize-compliant constant-RAM chunk-streamed whole-volume / z-ROI 3D ink inference CLI.
 
-100% compliant with the Vesuvius Challenge $150,000 3D Ink Detection Prize (`34_prizes.md`):
+Compliant with the Vesuvius Challenge $150,000 3D Ink Detection Prize (`34_prizes.md`):
 - Strictly crop-local (<= 2.500 mm): dynamically detects voxel size and caps
-  `S = min(256, int(2500.0 / vox_um) // 16 * 16)` (fallback 240 if metadata missing).
-- Zero cross-crop nonlinear post-processing: Pillar 1 (RectoLift-3D v0.6), Pillar 2
-  (DinoVolDirect-3D), and 1D normal-ray valley/hole fusion ALL run strictly inside ONE
-  `<= 2.500 mm` cubic crop (`predict_crop_ensemble`).
-- Across overlapping crops, ONLY Exception 2 simple 3D Hann weighted averaging is used.
-- Constant < 4 GB RAM on arbitrarily large 500-billion-voxel scrolls via Z-rolling
-  `1024x1024` macro-column streaming directly into `chunks=(128, 128, 128)` `uint8` Zarr.
-- Optional umbilicus centerline JSON (Exception 1) & deterministic fixed seed (`--seed 2027`).
-- Identical weights and settings across all scrolls (113 keV, 116 keV, unreleased scans).
+  `S = min(256, int(2500.0 / vox_um) // 32 * 32)` (256 = 2.212 mm at 8.64 um, 2.397 mm at 9.362 um;
+  fails loudly if voxel size is unknown unless `--voxel-size-um` is passed).
+- Zero cross-crop nonlinear post-processing: default `v26` mode (`RectoLift-3D v2.6`) runs
+  WSM-v2 orientation + `WSMPolarityHead` + 5-term 3D DoG high-pass filter + per-depth non-crossing WLS
+  surfaces (`smax = 120`) + Native/DoG 3-reader geometric consensus strictly inside ONE `<= 2.500 mm` crop.
+- Across overlapping crops, ONLY Exception 2 simple weighted averaging (Gaussian sigma=48 * crop valid mask
+  for v2.5/v2.6, Hann window for legacy modes) is used.
+- Constant < 8 GB host RAM (at `--tile-yx 1024`; < 4 GB at `--tile-yx 512`) on arbitrarily large scrolls
+  via Z-rolling macro-column streaming directly into `chunks=(128, 128, 128)` `uint8` multiscale OME-Zarr
+  (`0` judged full-res volume; `1`, `2` derived max-pooled display pyramid for VC3D & Neuroglancer).
+- Zero umbilicus required (optional `--umbilicus` Exception 1 tie-breaker when `|d_ct| < 2.0`),
+  fixed seed (`--seed 2027`), identical weights and settings across all scrolls.
 """
 from __future__ import annotations
 
@@ -33,6 +36,16 @@ try:
 except (ImportError, ModuleNotFoundError):
     def open_volume(path: str | Path, resolution: int | str = 0, **kwargs):
         src = str(path).rstrip("/")
+        if src.startswith("https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/"):
+            try:
+                import fsspec
+                rel = src.replace("https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/", "") + f"/{resolution}"
+                cdir = Path(kwargs.get("cache_dir", "cache")) / "s3_zarr"
+                cdir.mkdir(parents=True, exist_ok=True)
+                fs = fsspec.filesystem("simplecache", target_protocol="s3", target_options={"anon": True}, cache_storage=str(cdir))
+                return zarr.open_array(zarr.storage.FsspecStore(fs, path="vesuvius-challenge-open-data/" + rel), mode="r")
+            except Exception:
+                pass
         if src.startswith("http://") or src.startswith("https://") or "://" in src:
             store = zarr.storage.FsspecStore.from_url(src)
             grp = zarr.open_group(store=store, mode="r")
@@ -57,9 +70,7 @@ except (ImportError, ModuleNotFoundError):
 REPO_ROOT = Path(__file__).resolve().parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-from pillar2.model_dinovol_ink3d import normalize_ct_robust_gpu
-from pillar2.train_dinovol_direct import DinoVolDirect3D
-from rectolift3d.engine import RectoLift3DEngine, RectoLiftConfig
+from rectolift3d.engine_v25 import RectoLiftV25Config, RectoLiftV25Engine
 
 
 def set_seed(seed: int) -> None:
@@ -95,28 +106,30 @@ def detect_voxel_size_um(volume_src: str) -> float | None:
                     for tr in ds[0].get("coordinateTransformations", []):
                         if tr.get("type") == "scale" and "scale" in tr:
                             sc = float(tr["scale"][0])
-                            # Ignore placeholder unit-voxel scales [1.0, 1.0, 1.0] unless explicitly um
-                            if (is_um and 1.0 <= sc <= 50.0) or (not is_um and 1.5 < sc <= 50.0):
+                            # Ignore placeholder unit-voxel scales [1.0, 1.0, 1.0] even when units say micrometer
+                            if 2.0 <= sc <= 50.0:
                                 return sc
         except Exception:
             pass
 
-    # 2. Fallback: parse e.g. "9.366um" or "8.640um" from volume URL/path
+    # 2. Fallback: parse e.g. "9.362um" or "8.640um" from volume URL/path
     m = re.search(r"(\d+(?:\.\d+)?)um", volume_src)
     if m:
         val = float(m.group(1))
-        if 1.0 <= val <= 50.0:
+        if 2.0 <= val <= 50.0:
             return val
     return None
 
 
 def legal_crop_size_for_vox(vox_um: float | None, max_crop: int = 256) -> int:
-    """Guarantee S * vox_um <= 2500.0 um (multiple of 16, safe fallback 240 if unknown)."""
+    """Guarantee S * vox_um <= 2500.0 um (multiple of 32; conservative fallback 128 when spacing is None)."""
     if vox_um is None:
-        return min(max_crop, 240)
-    raw_cap = int(2500.0 / vox_um)
-    aligned = (raw_cap // 16) * 16
-    return max(128, min(max_crop, aligned))
+        return min(max_crop, 128)
+    raw_cap = int(2500.0 / float(vox_um))
+    aligned = (raw_cap // 32) * 32
+    if aligned < 64:
+        raise ValueError(f"Voxel spacing {vox_um} um exceeds 2.500 mm cap even at minimum 64^3 crop ({64 * vox_um:.1f} um)")
+    return min(max_crop, aligned)
 
 
 def load_umbilicus_zyx(src: str | None, vol_shape_zyx: tuple[int, int, int] | None = None) -> np.ndarray | None:
@@ -159,12 +172,13 @@ def _axis_starts(a: int, b: int, crop_size: int, step: int) -> list[int]:
 
 @torch.no_grad()
 def _predict_single_dinovol_crop(
-    model: DinoVolDirect3D,
+    model,
     raw_crop: np.ndarray,
     *,
     tta_flips: bool,
     device: torch.device,
 ) -> np.ndarray:
+    from pillar2.model_dinovol_ink3d import normalize_ct_robust_gpu
     S = raw_crop.shape[0]
     ct0 = normalize_ct_robust_gpu(torch.from_numpy(raw_crop.astype(np.float32))[None, None].to(device))
     flips = [(), (2,), (3,), (4,)] if tta_flips else [()]
@@ -187,8 +201,8 @@ def run_streamed_zarr(
     mode: str,
     crop_size: int,
     step: int,
-    engine: RectoLift3DEngine | None,
-    p2_model: DinoVolDirect3D | None,
+    engine,
+    p2_model,
     umbilicus_zyx: np.ndarray | None,
     tta_flips: bool,
     base_w1: float,
@@ -197,9 +211,10 @@ def run_streamed_zarr(
     valley_damp: float,
     tile_yx: int = 1024,
     chunk_size: int = 128,
+    voxel_size_um: float | None = None,
     device: torch.device = torch.device("cuda"),
 ) -> tuple[zarr.Group, dict]:
-    """Constant-RAM (< 4 GB) Z-rolling macro-column streamer directly into Zarr uint8."""
+    """Constant-RAM (< 4 GB) Z-rolling macro-column streamer directly into multiscale OME-Zarr uint8."""
     z0, y0, x0, z1, y1, x1 = bbox_zyx
     Dz, Dy, Dx = z1 - z0, y1 - y0, x1 - x0
 
@@ -211,9 +226,46 @@ def run_streamed_zarr(
         dtype=np.uint8,
         fill_value=0,
     )
+    # VC3D / Neuroglancer multiscale max-pooled pyramid levels "1" (2x) and "2" (4x)
+    # Max-pooling keeps 1-2 voxel thin recto ink bright and legible at overview zoom!
+    Dz1, Dy1, Dx1 = (Dz + 1) // 2, (Dy + 1) // 2, (Dx + 1) // 2
+    Dz2, Dy2, Dx2 = (Dz1 + 1) // 2, (Dy1 + 1) // 2, (Dx1 + 1) // 2
+    c1 = max(32, chunk_size // 2)
+    out_arr1 = root.create_array("1", shape=(Dz1, Dy1, Dx1), chunks=(c1, c1, c1), dtype=np.uint8, fill_value=0)
+    out_arr2 = root.create_array("2", shape=(Dz2, Dy2, Dx2), chunks=(c1, c1, c1), dtype=np.uint8, fill_value=0)
+
+    def _maxpool2x(a: np.ndarray) -> np.ndarray:
+        pz, py, px = a.shape[0] % 2, a.shape[1] % 2, a.shape[2] % 2
+        if pz or py or px:
+            a = np.pad(a, ((0, pz), (0, py), (0, px)), mode="edge")
+        return a.reshape(a.shape[0] // 2, 2, a.shape[1] // 2, 2, a.shape[2] // 2, 2).max(axis=(1, 3, 5))
+
+    s0 = float(voxel_size_um) if voxel_size_um is not None else 1.0
+    unit = "micrometer" if voxel_size_um is not None else "voxel"
+    root.attrs["multiscales"] = [
+        {
+            "version": "0.4",
+            "name": "3d_ink",
+            "axes": [
+                {"name": "z", "type": "space", "unit": unit},
+                {"name": "y", "type": "space", "unit": unit},
+                {"name": "x", "type": "space", "unit": unit},
+            ],
+            "datasets": [
+                {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [s0, s0, s0]}]},
+                {"path": "1", "coordinateTransformations": [{"type": "scale", "scale": [2.0 * s0, 2.0 * s0, 2.0 * s0]}]},
+                {"path": "2", "coordinateTransformations": [{"type": "scale", "scale": [4.0 * s0, 4.0 * s0, 4.0 * s0]}]},
+            ],
+            "type": "max_pool_2x2x2",
+        }
+    ]
 
     S = crop_size
-    w1 = np.hanning(S).astype(np.float32) * 0.95 + 0.05
+    if mode in ("v25", "v26"):
+        c = np.arange(S, dtype=np.float32) - (S - 1) / 2.0
+        w1 = np.exp(-0.5 * (c / (48.0 * S / 256.0)) ** 2).astype(np.float32)
+    else:
+        w1 = np.hanning(S).astype(np.float32) * 0.95 + 0.05
     win = w1[:, None, None] * w1[None, :, None] * w1[None, None, :]
 
     all_sz = _axis_starts(z0, z1, S, step)
@@ -259,6 +311,18 @@ def run_streamed_zarr(
                         u8 = np.clip(np.round(prob * 255.0), 0, 255).astype(np.uint8)
                         max_u8 = max(max_u8, int(u8.max()))
                         out_arr[zb0:zb1, ty0_loc:ty1_loc, tx0_loc:tx1_loc] = u8
+                        u8_1 = _maxpool2x(u8)
+                        out_arr1[
+                            zb0 // 2 : zb0 // 2 + u8_1.shape[0],
+                            ty0_loc // 2 : ty0_loc // 2 + u8_1.shape[1],
+                            tx0_loc // 2 : tx0_loc // 2 + u8_1.shape[2],
+                        ] = u8_1
+                        u8_2 = _maxpool2x(u8_1)
+                        out_arr2[
+                            zb0 // 4 : zb0 // 4 + u8_2.shape[0],
+                            ty0_loc // 4 : ty0_loc // 4 + u8_2.shape[1],
+                            tx0_loc // 4 : tx0_loc // 4 + u8_2.shape[2],
+                        ] = u8_2
                     acc_ring[idxs] = 0.0
                     wacc_ring[idxs] = 0.0
                     flushed_z_loc = zb1
@@ -277,7 +341,16 @@ def run_streamed_zarr(
                             continue
                         n_ran += 1
                         valid_np = None
-                        if mode == "ensemble":
+                        if mode in ("v25", "v26"):
+                            assert engine is not None
+                            pred, dbg = engine.predict_crop(
+                                raw,
+                                origin_zyx=(sz, sy, sx),
+                                umbilicus_zyx=umbilicus_zyx,
+                                return_debug=True,
+                            )
+                            valid_np = dbg.pop("valid_zyx", None)
+                        elif mode == "ensemble":
                             assert engine is not None and p2_model is not None
                             pred, dbg = engine.predict_crop_ensemble(
                                 raw,
@@ -323,7 +396,10 @@ def run_streamed_zarr(
 
                         w = win[lz0:lz1, ly0:ly1, lx0:lx1]
                         if valid_np is not None:
-                            w = w * (valid_np[lz0:lz1, ly0:ly1, lx0:lx1] > 0.85).astype(np.float32)
+                            if mode in ("v25", "v26"):
+                                w = w * valid_np[lz0:lz1, ly0:ly1, lx0:lx1]
+                            else:
+                                w = w * (valid_np[lz0:lz1, ly0:ly1, lx0:lx1] > 0.85).astype(np.float32)
 
                         r_idxs = np.arange(oz0 - z0, oz1 - z0) % ring_h
                         acc_ring[r_idxs, oy0 - gy0 : oy1 - gy0, ox0 - gx0 : ox1 - gx0] += w * pred[lz0:lz1, ly0:ly1, lx0:lx1]
@@ -340,18 +416,32 @@ def main() -> None:
     ap.add_argument("--bbox", type=int, nargs=6, default=None, metavar=("Z0", "Y0", "X0", "Z1", "Y1", "X1"))
     ap.add_argument("--z-range", type=int, nargs=2, default=None, metavar=("Z0", "Z1"), help="Infer full Y,X across [Z0, Z1)")
     ap.add_argument("--out", type=Path, required=True, help="Output .zarr path")
-    ap.add_argument("--mode", choices=("rectolift", "dinovol_direct", "ensemble"), default="ensemble")
+    ap.add_argument("--mode", choices=("v26", "v25", "rectolift", "dinovol_direct", "ensemble"), default="v26")
     default_ckpt_dir = Path(os.environ.get("VESUVIUS_CKPT_DIR", str(REPO_ROOT / "checkpoints")))
-    ap.add_argument("--dinovol-ckpt", type=Path, default=default_ckpt_dir / "soup_v51_champion.pt")
+    ap.add_argument("--wsm-ckpt", type=Path, default=default_ckpt_dir / "wsm_v2/wsm_v2_ckpt_025000.pt")
+    ap.add_argument("--polarity-ckpt", type=Path, default=default_ckpt_dir / "wsm_polarity_head_v1.pt", help="v2.6 WSMPolarityHead checkpoint (required in --mode v26 unless --no-polarity-head)")
+    ap.add_argument("--no-polarity-head", action="store_true", help="Disable WSMPolarityHead (run v2.5 d_CT polarity only)")
+    ap.add_argument("--no-fold-polarity", action="store_true", help="Disable per-pixel right-handed hairpin-fold polarity")
+    ap.add_argument("--smax", type=float, default=120.0, help="v2.6 WLS surface depth half-span (default 120.0 = zero seam holes)")
+    ap.add_argument("--dual-dog-weight", type=float, default=0.30, help="v2.6 Native/3D-DoG geometric-mean weight (0.0=native, 0.30=default)")
+    ap.add_argument("--out-gamma", type=float, default=3.0, help="v2.6 strictly monotonic label-smoothing exponent")
+    ap.add_argument("--reader-batch", type=int, default=16, help="v2.6 reader batch size (use 4 for 6-8 GB GPUs)")
+    ap.add_argument("--no-compile", action="store_true", help="Disable torch.compile on readers")
+    ap.add_argument("--dinovol-ckpt", type=Path, default=default_ckpt_dir / "soup_v62_clean_unseen.pt")
     ap.add_argument("--base-dinovol-ckpt", type=Path, default=default_ckpt_dir / "dinovol_ps8_9.6um/teacher_305k.pt")
     ap.add_argument("--surface-m7-dir", type=Path, default=default_ckpt_dir / "surface_m7")
     ap.add_argument("--readers-dir", type=Path, default=default_ckpt_dir / "readers")
     ap.add_argument("--tta-flips", action="store_true", help="Enable 4x octahedral 3D flip TTA on DinoVolDirect3D")
-    ap.add_argument("--base-w1", type=float, default=0.45)
+    ap.add_argument("--base-w1", type=float, default=0.65)
     ap.add_argument("--hole-w1", type=float, default=0.05)
     ap.add_argument("--valley-w1", type=float, default=0.85)
     ap.add_argument("--valley-damp", type=float, default=0.12)
-    ap.add_argument("--voronoi-power", type=float, default=0.0, help="Optional intra-wrap Voronoi sheet peak sharpening (e.g. 1.2)")
+    ap.add_argument("--voronoi-power", type=float, default=0.4, help="c_flat-gated intra-wrap Voronoi sheet sharpening (default 0.4)")
+    ap.add_argument("--no-p2-desmooth", action="store_true", help="Disable pointwise P2 floor desmoothing")
+    ap.add_argument("--fold-aware-polarity", action="store_true", help="Enable experimental per-voxel FOLD_MIX sweep")
+    ap.add_argument("--p2-dual-scale", action="store_true", help="Use dual-scale 1xS^3 + 8x128^3 Pillar-2 readout")
+    ap.add_argument("--octants", action="store_true", help="Enable adaptive 2x2x2 160^3 octants on curved crops")
+    ap.add_argument("--no-octants", action="store_true", help="Legacy no-op (octants are disabled by default)")
     ap.add_argument("--reader-v5-ckpt", type=str, default=None, help="Optional clean-room ReaderV5-Legal checkpoint")
     ap.add_argument("--reader-v5-weight", type=float, default=0.45)
     ap.add_argument("--reader-v5-focus-sigma", type=float, default=2.2)
@@ -369,10 +459,16 @@ def main() -> None:
     umb = load_umbilicus_zyx(args.umbilicus, tuple(int(s) for s in vol.shape))
 
     vox_um = args.voxel_size_um if args.voxel_size_um is not None else detect_voxel_size_um(args.volume)
+    if vox_um is None:
+        raise ValueError(
+            f"Could not detect physical voxel spacing (um) from metadata or URL for {args.volume!r}. "
+            "Pass --voxel-size-um explicitly to guarantee S * voxel_size_um <= 2.500 mm."
+        )
     max_crop = 128 if args.mode == "dinovol_direct" else 256
     crop_size = legal_crop_size_for_vox(vox_um, max_crop=max_crop)
     step = min(args.step, crop_size)
-    crop_mm = round((crop_size * vox_um) / 1000.0, 3) if vox_um is not None else None
+    crop_mm = round((crop_size * vox_um) / 1000.0, 3)
+    assert crop_mm <= 2.500 + 1e-6, f"Crop {crop_mm} mm exceeds 2.500 mm cap!"
     print(f"Detected vox_um={vox_um} -> strictly legal crop_size={crop_size}^3 ({crop_mm} mm <= 2.500 mm), step={step}", flush=True)
 
     if args.bbox is not None:
@@ -384,7 +480,37 @@ def main() -> None:
 
     engine = None
     p2_model = None
-    if args.mode in ("rectolift", "ensemble"):
+    pol_ckpt: str | None = None
+    if args.mode in ("v26", "v25"):
+        if args.mode == "v26" and not args.no_polarity_head:
+            if not args.polarity_ckpt.exists():
+                raise FileNotFoundError(
+                    f"Missing required v2.6 WSMPolarityHead checkpoint: {args.polarity_ckpt}. "
+                    "Download wsm_polarity_head_v1.pt or pass --no-polarity-head / --mode v25 explicitly."
+                )
+            pol_ckpt = str(args.polarity_ckpt)
+        eff_smax = min(float(args.smax), float(crop_size) / 2.0 - 8.0)
+        engine = RectoLiftV25Engine(
+            RectoLiftV25Config(
+                crop_size=crop_size,
+                tile_size=min(256, crop_size),
+                reader_checkpoints=(
+                    (str(args.readers_dir / "rectina/m6/ckpt_020000.pth"), 0.35),
+                    (str(args.readers_dir / "rectina/m4/ckpt_020000.pth"), 0.25),
+                    (str(args.readers_dir / "argus-v3.pth"), 0.40),
+                ),
+                wsm_ckpt=str(args.wsm_ckpt),
+                polarity_ckpt=pol_ckpt,
+                fold_polarity=(not args.no_fold_polarity),
+                smax=eff_smax,
+                dual_dog_weight=args.dual_dog_weight,
+                out_gamma=args.out_gamma,
+                reader_batch=args.reader_batch,
+                compile_readers=(not args.no_compile),
+            )
+        )
+    elif args.mode in ("rectolift", "ensemble"):
+        from rectolift3d.engine import RectoLift3DEngine, RectoLiftConfig
         reader_ckpts = (
             (str(args.readers_dir / "argus-v3.pth"), 0.55),
             (str(args.readers_dir / "reader-v4.pth"), 0.30),
@@ -405,21 +531,28 @@ def main() -> None:
                 reader_v5_weight=args.reader_v5_weight,
                 reader_v5_focus_sigma=args.reader_v5_focus_sigma,
                 voronoi_power=args.voronoi_power,
+                desmooth_p2=(not args.no_p2_desmooth),
+                fold_aware_polarity=args.fold_aware_polarity,
+                p2_dual_scale=args.p2_dual_scale,
+                adaptive_octants=(args.octants and not args.no_octants),
                 tta_flips=False,
-                compile_models=True,
+                compile_models=(not args.no_compile),
             )
         )
     if args.mode in ("dinovol_direct", "ensemble"):
+        from pillar2.train_dinovol_direct import DinoVolDirect3D
         assert args.dinovol_ckpt.exists(), f"Missing checkpoint: {args.dinovol_ckpt}"
         ck = torch.load(args.dinovol_ckpt, map_location="cpu", weights_only=False)
         sd = ck.get("ema", ck["model"])
         use_dense_res = any(k.startswith("dense_res.") for k in sd)
+        use_trunk_res = any(k.startswith("trunk_res.") for k in sd)
         p2_model = DinoVolDirect3D(
             dinovol_ckpt=args.base_dinovol_ckpt,
             init_ink32_path=None,
             unfreeze_last_blocks=0,
             unfreeze_dense_head=False,
             use_dense_res=use_dense_res,
+            use_trunk_res=use_trunk_res,
             device="cuda",
         ).cuda()
         p2_model.load_state_dict(sd, strict=True)
@@ -441,10 +574,14 @@ def main() -> None:
         valley_w1=args.valley_w1,
         valley_damp=args.valley_damp,
         tile_yx=args.tile_yx,
+        voxel_size_um=vox_um,
     )
     elapsed = round(time.perf_counter() - t0, 1)
     root.attrs["bbox_zyx"] = list(bbox)
     root.attrs["mode"] = args.mode
+    root.attrs["polarity_head"] = bool(pol_ckpt is not None)
+    root.attrs["dual_dog_weight"] = float(args.dual_dog_weight)
+    root.attrs["out_gamma"] = float(args.out_gamma)
     root.attrs["crop_size"] = crop_size
     root.attrs["voxel_size_um"] = vox_um
     root.attrs["crop_mm"] = crop_mm

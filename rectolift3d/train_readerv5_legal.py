@@ -348,19 +348,25 @@ def main() -> None:
         warped21, dz_target = apply_synthetic_peel_warp(slab25, max_shift=3.5)
         x_in = norm_mad_3d_batch(warped21)
 
+        # 20% verso-zero hard negatives: teach ReaderV5-Legal to output 0.00 on z-flipped verso/back-of-sheet!
+        verso_neg = torch.rand((x_in.shape[0],), device=device) < 0.20
+        x_train = torch.where(verso_neg[:, None, None, None, None], torch.flip(x_in, dims=(2,)), x_in)
+        ink_tgt = torch.where(verso_neg[:, None, None], torch.zeros_like(ink_gt), ink_gt)
+        dz_valid = valid * (~verso_neg).float()[:, None, None]
+
         flip_mask = torch.rand((x_in.shape[0],), device=device) < 0.5
         x_pol = torch.where(flip_mask[:, None, None, None, None], torch.flip(x_in, dims=(2,)), x_in)
         pol_tgt = (~flip_mask).float()
 
         opt.zero_grad(set_to_none=True)
         with torch.autocast(device.type, dtype=torch.bfloat16):
-            ink_lg, dz_pred = model(x_in)
+            ink_lg, dz_pred = model(x_train)
             ink_lg = ink_lg[:, 0].float()
             dz_pred = dz_pred.float()
 
-            bce = (F.binary_cross_entropy_with_logits(ink_lg, ink_gt, reduction="none") * valid).sum() / valid.sum().clamp_min(1.0)
-            dice = soft_dice_loss(ink_lg, ink_gt, valid)
-            dz_loss = (F.smooth_l1_loss(dz_pred, dz_target, reduction="none")[:, 0] * valid).sum() / valid.sum().clamp_min(1.0)
+            bce = (F.binary_cross_entropy_with_logits(ink_lg, ink_tgt, reduction="none") * valid).sum() / valid.sum().clamp_min(1.0)
+            dice = soft_dice_loss(ink_lg, ink_tgt, valid)
+            dz_loss = (F.smooth_l1_loss(dz_pred, dz_target, reduction="none")[:, 0] * dz_valid).sum() / dz_valid.sum().clamp_min(1.0)
             pol_lg = raw_model.side(x_pol)
             pol_loss = F.binary_cross_entropy_with_logits(pol_lg, pol_tgt)
 

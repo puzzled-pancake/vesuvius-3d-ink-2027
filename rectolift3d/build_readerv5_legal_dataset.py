@@ -32,9 +32,14 @@ except Exception:
 
     def open_volume(path: str | Path, resolution: int | str = 0, **kwargs):
         src = str(path).rstrip("/")
-        store = zarr.storage.FsspecStore.from_url(src) if "://" in src else src
-        grp = zarr.open_group(store=store, mode="r")
-        return grp[str(resolution)] if str(resolution) in grp else grp
+        if "://" in src:
+            store = zarr.storage.FsspecStore.from_url(src, read_only=True)
+        else:
+            store = src
+        root = zarr.open(store=store, mode="r")
+        if hasattr(root, "keys") and str(resolution) in root:
+            return root[str(resolution)]
+        return root
 
 S3 = "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/"
 NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
@@ -270,7 +275,11 @@ def main() -> None:
     specs = [
         ("PHerc0139", "9.362um-1.2m-113keV-volume-20250728140407.zarr", "superres_2p4", None, False, None, None, 30, 24, 560),
         ("PHerc0814", "9.362um-1.2m-113keV-volume-20250804134230.zarr", "superres_2p4", None, False, None, None, 19, 18, 320),
+        # FIRST-EVER 2.401um super-res on native 8.64um / 116keV (100% NON-RESERVED!)
+        ("PHerc0009B", "8.64um-1.2m-116keV-volume-20250521125136.zarr", "superres_2p4", None, False, None, None, 20, 24, 420),
+        ("PHerc0306B", "8.64um-1.2m-116keV-volume-20250521133212.zarr", "argus_r4", None, False, None, None, 4, 60, 60),
         ("PHerc1447", "8.64um-1.2m-116keV-volume-20250521151220.zarr", "argus_r4", "20250521151220-8.64um.tifxyz", True, 16198, 15700, 24, 55, 360),
+        ("PHerc0800", "8.64um-1.2m-116keV-volume-20250521135224.zarr", "argus_r4", "20250521135224-8.64um.tifxyz", True, 16198, 15700, 6, 32, 160),
     ]
     for sc, sv_suf, om, msuf, is_gp, rz, zmax, msegs, pps, tot in specs:
         extract_sv_patches(

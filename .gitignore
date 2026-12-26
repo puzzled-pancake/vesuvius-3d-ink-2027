@@ -1,7 +1,9 @@
 __pycache__/
 *.py[cod]
 checkpoints/
-data/
+data/*
+!data/wsm_polarity_head_manifest.json
+!data/wsm_polarity_training_regions.csv
 runs/
 cache/
 eval_outputs/

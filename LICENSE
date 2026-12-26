@@ -2,6 +2,12 @@ MIT License
 
 Copyright (c) 2026 Vesuvius Challenge Submission Authors
 
+Portions of this codebase adapt or incorporate MIT-licensed work from the
+Vesuvius Challenge community:
+- Copyright (c) 2026 Yupeng Tang (`yupengtang/vesuvius-3d-ink`, `ink3d_lift.py`)
+- Copyright (c) 2026 Vesuvius Scroll 2x Upscaler Contributors (`JasonW25/Scroll-Super-Resolution`)
+- Copyright (c) 2024 ScrollPrize Contributors (`ScrollPrize/villa`)
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights

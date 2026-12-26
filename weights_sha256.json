@@ -1,0 +1,22 @@
+{
+  "wsm_polarity_head_v1.pt": {
+    "sha256": "4adcbf3a04bf6fc6624404f1a62e59b7b5f47cf52f5ac5eed2d663c748204ec9",
+    "bytes": 5613913
+  },
+  "wsm_v2_ckpt_025000.pt": {
+    "sha256": "c10f3599a2602764fd7ac61dd05076caa25ef7d4b5e4e6987d2603e524e3e83e",
+    "bytes": 1180923201
+  },
+  "rectina/m6/ckpt_020000.pth": {
+    "sha256": "586d06892d9967f86d78ca45d57f648c519e1f26cc1139633032d21ff03839b7",
+    "bytes": 138357833
+  },
+  "rectina/m4/ckpt_020000.pth": {
+    "sha256": "15e3814db216149d27dcbf0316999d9773c0a51d0dc24a3b561b07a4ad6f4e72",
+    "bytes": 276652215
+  },
+  "argus-v3.pth": {
+    "sha256": "2d887d2bffaadcefae1507bea269e04e1e79c47a6320cce6071d701b4089bbe3",
+    "bytes": 272902857
+  }
+}

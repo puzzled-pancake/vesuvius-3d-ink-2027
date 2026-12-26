@@ -1,21 +1,25 @@
-"""RectoLift-3D v0.4: Blackwell-optimized, strictly crop-local (<= 2.5 mm) 3D ink engine.
+"""RectoLift-3D v0.9: Blackwell-optimized, strictly crop-local (<= 2.5 mm) 3D ink engine.
 
 Core architecture (100% compliant with Vesuvius Challenge $150k 3D Ink Detection Prize):
 1. Crop-local recto surface prediction via whitelisted `surface_m7_nnunet` strictly on
    one <= 2.5 mm cube (256^3 at 8.6-9.4 um).
 2. Full 3D structure-tensor alignment into canonical `(R, Z, T)` coordinates (plus
-   optional umbilicus centerline prior, Exception 1).
-3. Iterative 3-pass 2D-FFT Poisson "curved-book" flattening (0.24-vox synthetic MAE,
-   ~4 ms on GPU): estimates local sheet slope fields `(dh/dz, dh/dt)` from 3D surface
-   gradients, solves Neumann-BC Poisson via FFT, and warps all parallel curved wraps
-   flat simultaneously with zero sheet-merging artifacts.
-4. Fast coarse stride-8 orientation probe locks forward/reverse recto depth direction
-   (9x+ SNR separation, works even without an umbilicus), followed by a single-direction
-   dense stride-2 17-slice sliding sweep (~2.7s/crop on RTX 5060 Ti!) using a compiled
-   static-batch BF16 ensemble (`argus-v3` + `reader-v4` + `reader-v3`).
-5. Sharp 1D-ridge recto-gating along `R` (with optional gentle tangential hole-fill and
-   CT papyrus mask) to kill neighboring-sheet bleed, exact unwarp `r -> r - h(z, t)`,
-   and inverse 3D rotation back to `(Z, Y, X)`.
+   optional per-voxel Exception-1 umbilicus centerline ray field). On strongly curved
+   inner windings (`kappa = lambda3 / sum(lambda) < 0.78`), automatically splits the
+   ALREADY-computed `m7` + `p2` inside the single `<= 2.5 mm` crop into `2x2x2`
+   overlapping `160^3` octant sub-frames so max curvature halves and sagitta drops 2.6x.
+3. Iterative 3-pass 2D-FFT Poisson "curved-book" flattening (3-band R-varying curvature)
+   coupled with TRUE ORTHOGONAL LOCAL-NORMAL RAY SAMPLING directly from `ct_rzt`
+   (`r' = r + h + delta*gamma, z' = z - delta*h_z*gamma, t' = t - delta*h_t*gamma`),
+   eliminating oblique sideways shear blur across 17/21-slice reader stacks.
+4. Per-voxel fold-aware CT polarity field `D_CT(r, z, t)` + per-voxel Exception-1
+   umbilicus field `U(r, z, t)`: runs 1 fast sweep on uniform crops and automatic
+   per-voxel FWD/REV blending across central-crease / hairpin-fold crops.
+5. Exact de-smoothing of `bce_label_smoothing=0.5` Pillar-1 readers (`argus-v3`,
+   `reader-v4`, `reader-v3`), mod-64/mod-32 reflect-padding crash guard for arbitrary
+   voxel-size crops (`240`, `208`, `160`), intra-wrap 1D peak-lock on both P1 and P2,
+   post-warp flatness-confidence fusion `c_flat`, and sub-voxel `AutoFocus dz`
+   bilinear splatting for clean-room `ReaderV5-Legal`.
 6. Simple 3D Hann window tiling across overlapping crops (Exception 2).
 """
 from __future__ import annotations
@@ -74,7 +78,21 @@ class RectoLiftConfig:
     reader_v5_ckpt: str | None = None
     reader_v5_weight: float = 0.45
     reader_v5_focus_sigma: float = 2.2
-    voronoi_power: float = 0.0
+    reader_v5_dz_splat: bool = True
+    voronoi_power: float = 0.4
+    desmooth_readers: bool = True
+    desmooth_p2: bool = True
+    p2_desmooth_floor: float = 0.22
+    p2_desmooth_scale: float = 0.72
+    p2_desmooth_gamma: float = 1.30
+    p1_peak_lock: bool = True
+    orthogonal_ray_sampling: bool = True
+    adaptive_octants: bool = False
+    octant_coherence_thresh: float = 0.78
+    octant_size: int = 160
+    flatness_gate_fusion: bool = True
+    fold_aware_polarity: bool = False
+    p2_dual_scale: bool = False
     compile_models: bool = True
     device: str = "cuda"
 
@@ -123,26 +141,28 @@ def _load_reader_model(ckpt_path: str | Path, device: torch.device, compile_it: 
     return model
 
 
-def _dominant_normal_zyx(
+def _dominant_normal_coherence_zyx(
     surf_prob_DHW: torch.Tensor,
     origin_zyx: tuple[int, int, int] | None = None,
     umbilicus_zyx: np.ndarray | None = None,
-) -> tuple[np.ndarray, bool]:
-    """Estimate dominant 3D unit normal (z, y, x) via structure tensor of surface_m7."""
+) -> tuple[np.ndarray, bool, float]:
+    """Estimate dominant 3D unit normal (z, y, x) and eigenvalue coherence kappa = l3/(l1+l2+l3)."""
     s_small = F.avg_pool3d(surf_prob_DHW[None, None], kernel_size=2, stride=2)[0, 0]
     gz = s_small[2:, 1:-1, 1:-1] - s_small[:-2, 1:-1, 1:-1]
     gy = s_small[1:-1, 2:, 1:-1] - s_small[1:-1, :-2, 1:-1]
     gx = s_small[1:-1, 1:-1, 2:] - s_small[1:-1, 1:-1, :-2]
     mag2 = gz * gz + gy * gy + gx * gx
     mask = mag2 > 1e-4
+    kappa = 1.0
     if int(mask.sum().item()) < 64:
         e0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     else:
         g = torch.stack([gz[mask], gy[mask], gx[mask]], dim=1)
         G = (g.T @ g).double().cpu().numpy()
-        _, eigvecs = np.linalg.eigh(G)
+        eigvals, eigvecs = np.linalg.eigh(G)
         e0 = eigvecs[:, -1]
         e0 = e0 / max(1e-12, float(np.linalg.norm(e0)))
+        kappa = float(max(0.0, eigvals[-1]) / max(1e-12, float(np.maximum(eigvals, 0.0).sum())))
 
     has_sign = False
     if umbilicus_zyx is not None and origin_zyx is not None and len(umbilicus_zyx) > 0:
@@ -160,6 +180,18 @@ def _dominant_normal_zyx(
                 e0 = -e0
             has_sign = True
 
+    return e0, has_sign, kappa
+
+
+def _dominant_normal_zyx(
+    surf_prob_DHW: torch.Tensor,
+    origin_zyx: tuple[int, int, int] | None = None,
+    umbilicus_zyx: np.ndarray | None = None,
+) -> tuple[np.ndarray, bool]:
+    """Backwards-compatible wrapper returning `(e0_zyx, has_sign)`."""
+    e0, has_sign, _ = _dominant_normal_coherence_zyx(
+        surf_prob_DHW, origin_zyx=origin_zyx, umbilicus_zyx=umbilicus_zyx
+    )
     return e0, has_sign
 
 
@@ -248,14 +280,12 @@ def _estimate_curved_book_step(
     evals, evecs = torch.linalg.eigh(J)
     n = evecs[..., -1]
     n = n * torch.where(n[..., 0:1] >= 0.0, 1.0, -1.0)
-    # Only damp truly empty/isotropic zones; keep full slope on real sheets
     aniso = (evals[..., 2] - evals[..., 1]) / (evals[..., 2] + 1e-6)
     conf = ((aniso - 0.15) / 0.25).clamp(0.0, 1.0)
     n_r = n[..., 0].clamp_min(0.35)
     p2 = (-n[..., 1] / n_r).clamp(-1.2, 1.2) * conf * 2.0
     q2 = (-n[..., 2] / n_r).clamp(-1.2, 1.2) * conf * 2.0
 
-    # Mirror for Neumann BCs & solve exact FFT Poisson with exact forward-diff adjoint
     p_ext = torch.cat([p2, -torch.flip(p2, dims=(0,))], dim=0)
     p_ext = torch.cat([p_ext, torch.flip(p_ext, dims=(1,))], dim=1)
     q_ext = torch.cat([q2, torch.flip(q2, dims=(0,))], dim=0)
@@ -307,7 +337,6 @@ def _estimate_curved_book_heightfield(
         slice(R2 // 4, (3 * R2) // 4),
         slice(R2 // 2, R2),
     ]
-    # Piecewise linear blending weights across R with band centers at 0.25, 0.50, 0.75
     rn = torch.linspace(0.0, 1.0, R, device=device, dtype=torch.float32)
     w0 = ((0.50 - rn) / 0.25).clamp(0.0, 1.0).view(R, 1, 1)
     w2 = ((rn - 0.50) / 0.25).clamp(0.0, 1.0).view(R, 1, 1)
@@ -320,13 +349,11 @@ def _estimate_curved_book_heightfield(
             _estimate_curved_book_step(cur, slope_sigma=slope_sigma, max_shift=max_shift, r_slice=sl)
             for sl in slices
         ]
-        # Limit cross-band delta so |dh/dr| stays <= 0.25 (strictly monotonic invertible!)
         max_band_diff = 0.22 * (R * 0.25)
         hs[0] = hs[1] + (hs[0] - hs[1]).clamp(-max_band_diff, max_band_diff)
         hs[2] = hs[1] + (hs[2] - hs[1]).clamp(-max_band_diff, max_band_diff)
         dh_rzt = w0 * hs[0].unsqueeze(0) + w1 * hs[1].unsqueeze(0) + w2 * hs[2].unsqueeze(0)
         h_tot = (h_tot + dh_rzt).clamp(-max_shift, max_shift)
-        # Re-enforce monotonicity across R: |h(r+1) - h(r)| <= 0.28 via 3-band re-projection
         h_mid = h_tot[R // 2]
         h_lo = h_mid + (h_tot[R // 4] - h_mid).clamp(-max_band_diff, max_band_diff)
         h_hi = h_mid + (h_tot[(3 * R) // 4] - h_mid).clamp(-max_band_diff, max_band_diff)
@@ -346,7 +373,7 @@ def _warp_along_r_gpu(vol_RZT: torch.Tensor, shift: torch.Tensor) -> torch.Tenso
     gx = 2.0 * tt / (T - 1.0) - 1.0
     gy = 2.0 * zz / (Z - 1.0) - 1.0
     gz = 2.0 * rr / (R - 1.0) - 1.0
-    grid = torch.stack([gx, gy, gz], dim=-1)[None]  # (1, R, Z, T, 3)
+    grid = torch.stack([gx, gy, gz], dim=-1)[None]
     return F.grid_sample(
         vol_RZT[None, None].float(),
         grid,
@@ -385,6 +412,99 @@ def _unwarp_along_r_gpu(vol_RZT: torch.Tensor, shift: torch.Tensor, n_iters: int
     )[0, 0]
 
 
+def _precompute_ortho_ray_fields(
+    h_ZT: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Precompute smoothed slopes (hz, ht) and normal factor gamma = (1 + hz^2 + ht^2)^-0.5."""
+    h3 = h_ZT.unsqueeze(0) if h_ZT.ndim == 2 else h_ZT
+    h_s = _gaussian_blur_2d(h3[:, None], sigma=3.0)[:, 0]
+    hz = F.pad(0.5 * (h_s[:, 2:, :] - h_s[:, :-2, :]), (0, 0, 1, 1), mode="replicate").clamp(-1.5, 1.5)
+    ht = F.pad(0.5 * (h_s[:, :, 2:] - h_s[:, :, :-2]), (1, 1, 0, 0), mode="replicate").clamp(-1.5, 1.5)
+    gamma = torch.rsqrt(1.0 + hz * hz + ht * ht)
+    return h3, hz, ht, gamma
+
+
+def _sample_ortho_ray_stack(
+    ct_rzt: torch.Tensor,
+    in_bounds_rzt: torch.Tensor,
+    h_fields: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    rc_b: list[int],
+    deltas: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample true orthogonal local-normal stacks directly from unwarped `ct_rzt`.
+
+    Eliminates the 8-12 px oblique sideways motion-blur of 1D R-shear slicing on curved sheets:
+      r'(d) = r_c + h(r_c, z, t) + d * gamma
+      z'(d) = z - d * h_z * gamma
+      t'(d) = t - d * h_t * gamma
+    """
+    h3, hz, ht, gamma = h_fields
+    R, Z, T = ct_rzt.shape
+    device = ct_rzt.device
+    actual = len(rc_b)
+    D_st = int(deltas.numel())
+
+    rc_t = torch.tensor(rc_b, device=device, dtype=torch.long)
+    h_idx = torch.zeros_like(rc_t) if h3.shape[0] == 1 else rc_t
+    r0 = rc_t.float().view(actual, 1, 1) + h3[h_idx]
+    gam_b = gamma[h_idx]
+    hz_g = hz[h_idx] * gam_b
+    ht_g = ht[h_idx] * gam_b
+
+    z_grid = torch.arange(Z, device=device, dtype=torch.float32).view(1, 1, Z, 1)
+    t_grid = torch.arange(T, device=device, dtype=torch.float32).view(1, 1, 1, T)
+    d4 = deltas.view(1, D_st, 1, 1)
+
+    r_p = r0[:, None] + d4 * gam_b[:, None]
+    z_p = z_grid - d4 * hz_g[:, None]
+    t_p = t_grid - d4 * ht_g[:, None]
+
+    gx = 2.0 * t_p / (T - 1.0) - 1.0
+    gy = 2.0 * z_p / (Z - 1.0) - 1.0
+    gz = 2.0 * r_p / (R - 1.0) - 1.0
+    grid = torch.stack([gx, gy, gz], dim=-1).reshape(1, actual * D_st, Z, T, 3)
+
+    ct_s = F.grid_sample(
+        ct_rzt[None, None].float(),
+        grid,
+        mode="bilinear",
+        padding_mode="zeros",
+        align_corners=True,
+    ).reshape(actual, 1, D_st, Z, T)
+    vm_s = (
+        F.grid_sample(
+            in_bounds_rzt[None, None].float(),
+            grid,
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=True,
+        ).reshape(actual, 1, D_st, Z, T)
+        > 0.99
+    )
+    return ct_s, vm_s
+
+
+def _compute_post_warp_flatness(m7_flat: torch.Tensor) -> torch.Tensor:
+    """Local post-warp flatness confidence c_flat in [0, 1] from 3D structure tensor of `m7_flat`."""
+    R, Z, T = m7_flat.shape
+    s = F.avg_pool3d(m7_flat[None, None], kernel_size=2, stride=2)[0, 0]
+    gr = F.pad(s[2:] - s[:-2], (0, 0, 0, 0, 1, 1)) * 0.5
+    gz = F.pad(s[:, 2:] - s[:, :-2], (0, 0, 1, 1, 0, 0)) * 0.5
+    gt = F.pad(s[:, :, 2:] - s[:, :, :-2], (1, 1, 0, 0, 0, 0)) * 0.5
+
+    def _sm(x: torch.Tensor) -> torch.Tensor:
+        return F.avg_pool3d(x[None, None], kernel_size=(5, 7, 7), stride=1, padding=(2, 3, 3))[0, 0]
+
+    Jrr = _sm(gr * gr)
+    Jzz = _sm(gz * gz)
+    Jtt = _sm(gt * gt)
+    tr = Jrr + Jzz + Jtt
+    nr_abs = (Jrr / tr.clamp_min(1e-6)).clamp(0.0, 1.0).sqrt()
+    c_raw = ((nr_abs - 0.75) / 0.18).clamp(0.0, 1.0)
+    c_2x = torch.where(tr > 1e-4, c_raw, torch.ones_like(c_raw))
+    return F.interpolate(c_2x[None, None], size=(R, Z, T), mode="trilinear", align_corners=True)[0, 0]
+
+
 def fuse_p1_p2_1d_normal_ray_gpu(
     p1_flat: torch.Tensor,
     p2_flat: torch.Tensor,
@@ -396,30 +516,31 @@ def fuse_p1_p2_1d_normal_ray_gpu(
     valley_w1: float = 0.85,
     valley_damp: float = 0.12,
     voronoi_power: float = 0.0,
+    p1_peak_lock: bool = True,
+    flatness_gate: bool = True,
 ) -> torch.Tensor:
-    """Strictly crop-local 1D normal-ray self-peak-locked P1+P2 fusion in flattened (R, Z, T).
-
-    Zero black holes & razor-sharp bleed kill:
-      - NEVER uses `m7_ray` to damp missing-`m7` delamination pockets (which punched holes!).
-      - Uses 1D normal-ray self-peak-locking on `p2_flat` along R (+-4 vox < half wrap spacing).
-      - Optional Voronoi competing-sheet peak localization (`voronoi_power > 0`):
-          * On any real sheet peak (`m7_here >= 0.18`), uses tight +-4 vox window so tightly
-            compressed adjacent wraps (6+ vox apart) never damp each other (`ratio == 1.0`).
-          * In off-sheet valleys (`m7_here < 0.18`), uses +-6 vox window to crush d=+-6 bleed.
-          * Inside an m7 delamination hole (`m7_ref < 0.10`), `c_valley -> 0` (ZERO holes!).
-    """
+    """Strictly crop-local 1D normal-ray self-peak-locked P1+P2 fusion in flattened (R, Z, T)."""
     m7_5 = m7_flat[None, None]
     m7_here = F.max_pool3d(m7_5, kernel_size=(3, 1, 1), stride=1, padding=(1, 0, 0))[0, 0]
     c_sheet = ((m7_here - 0.06) / 0.18).clamp(0.0, 1.0)
 
-    # Monotonic prior calibration + strictly intra-wrap 1D normal-ray self-peak-locking (+-4 vox < half wrap spacing!)
+    # Intra-wrap 1D normal-ray self-peak-locking on Pillar 1 (kills +-2 vox z-window-jitter plateau!)
+    if p1_peak_lock:
+        p1_rmax = F.max_pool3d(p1_flat[None, None], kernel_size=(7, 1, 1), stride=1, padding=(3, 0, 0))[0, 0]
+        p1_perp = p1_flat * ((p1_flat + 0.05) / (p1_rmax + 0.05)).pow(1.35)
+    else:
+        p1_perp = p1_flat
+
+    # Monotonic prior calibration + strictly intra-wrap 1D normal-ray self-peak-locking on Pillar 2
     p2_cal = ((p2_flat - 0.04) / 0.96).clamp(0.0, 1.0).pow(1.30)
     p2_rmax = F.max_pool3d(p2_cal[None, None], kernel_size=(9, 1, 1), stride=1, padding=(4, 0, 0))[0, 0]
     p2_peak_ratio = ((p2_cal + 0.05) / (p2_rmax + 0.05)).pow(1.45)
     p2_perp = p2_cal * p2_peak_ratio
 
-    w1 = hole_w1 + (base_w1 - hole_w1) * c_sheet
-    fused = (w1 * p1_flat + (1.0 - w1) * p2_perp).clamp(0.0, 1.0)
+    # Post-warp flatness confidence: full P1 weight where truly flat, falls back to rotation-invariant P2 on hairpin folds!
+    c_flat = _compute_post_warp_flatness(m7_flat) if flatness_gate else 1.0
+    w1 = hole_w1 + (base_w1 - hole_w1) * c_sheet * c_flat
+    fused = (w1 * p1_perp + (1.0 - w1) * p2_perp).clamp(0.0, 1.0)
 
     if voronoi_power > 0.0:
         m7_rmax9 = F.max_pool3d(m7_5, kernel_size=(9, 1, 1), stride=1, padding=(4, 0, 0))[0, 0]
@@ -427,7 +548,7 @@ def fuse_p1_p2_1d_normal_ray_gpu(
         m7_ref = torch.where(m7_here >= 0.18, m7_rmax9, m7_rmax13)
         c_valley = ((m7_ref - 0.10) / 0.22).clamp(0.0, 1.0)
         v_ratio = ((m7_here + 0.03) / (m7_ref + 0.03)).clamp(0.0, 1.0).pow(voronoi_power)
-        v_gate = 1.0 - c_valley * (1.0 - v_ratio)
+        v_gate = 1.0 - (c_valley * c_flat) * (1.0 - v_ratio)
         fused = (fused * v_gate).clamp(0.0, 1.0)
 
     return fused
@@ -438,15 +559,7 @@ def _estimate_recto_polarity_ct(
     m7_flat: torch.Tensor,
     bounds_flat: torch.Tensor,
 ) -> tuple[float, int]:
-    """Strictly crop-local physical recto polarity from CT asymmetry across `surface_m7` peaks.
-
-    All 2.5D ink readers (`argus-v3`, `reader-v4`, `reader-v3`) expect slices `0..7` = papyrus
-    interior (higher CT) and slices `9..16` = inter-wrap air gap (lower CT).
-    Since `surface_m7` peaks at the recto air-papyrus interface:
-      - d_ct = E_{m7 peak}[ mean(CT[r+2..r+4]) - mean(CT[r-4..r-2]) ] < 0  => +R points to air (rev=False)
-      - d_ct > 0                                                          => +R points to papyrus (rev=True)
-    Returns `(d_ct, n_peaks)`.
-    """
+    """Strictly crop-local physical recto polarity from CT asymmetry across `surface_m7` peaks."""
     R = ct_flat.shape[0]
     if R < 20:
         return 0.0, 0
@@ -467,6 +580,90 @@ def _estimate_recto_polarity_ct(
     return d_ct, n_pk
 
 
+def _estimate_fold_aware_polarity_field(
+    ct_flat: torch.Tensor,
+    m7_flat: torch.Tensor,
+    bounds_flat: torch.Tensor,
+    e0_zyx: np.ndarray,
+    rot_33: np.ndarray,
+    h_ZT: torch.Tensor | None,
+    origin_zyx: tuple[int, int, int] | None,
+    umbilicus_zyx: np.ndarray | None,
+) -> tuple[float, int, torch.Tensor, bool]:
+    """Per-voxel fold-aware polarity score `score_rev(R, Z, T)` (>0 => REV, <0 => FWD).
+
+    Combines spatially smoothed local CT asymmetry `D_CT(r, z, t)` with optional per-voxel
+    Exception-1 umbilicus radial sign `U(r, z, t)` so central-crease crops containing opposite
+    recto polarities on opposite sides of a fold get blended cleanly per-voxel!
+    """
+    R, Z, T = ct_flat.shape
+    device = ct_flat.device
+    d_ct, n_pk = _estimate_recto_polarity_ct(ct_flat, m7_flat, bounds_flat)
+
+    # Spatially smoothed CT asymmetry field D_CT(r, z, t)
+    d_ct_field = torch.full((R, Z, T), d_ct, device=device, dtype=torch.float32)
+    is_pk = None
+    if R >= 20 and n_pk >= 100:
+        m = m7_flat
+        is_pk = (
+            (m[8:-8] > 0.28)
+            & (m[8:-8] >= m[7:-9])
+            & (m[8:-8] > m[9:-7])
+            & bounds_flat[8:-8]
+        )
+        ct_pos = (ct_flat[10:-6] + ct_flat[11:-5] + ct_flat[12:-4]) / 3.0
+        ct_neg = (ct_flat[6:-10] + ct_flat[5:-11] + ct_flat[4:-12]) / 3.0
+        w_vol = torch.zeros_like(m7_flat)
+        num_vol = torch.zeros_like(m7_flat)
+        w_sl = m[8:-8] * is_pk.float()
+        w_vol[8:-8] = w_sl
+        num_vol[8:-8] = (ct_pos - ct_neg) * w_sl
+        # Smooth at 4x downscale over +-24 vox tangentially and +-8 vox radially
+        w_4 = F.avg_pool3d(w_vol[None, None], kernel_size=4, stride=4)
+        n_4 = F.avg_pool3d(num_vol[None, None], kernel_size=4, stride=4)
+        for _ in range(2):
+            w_4 = F.avg_pool3d(w_4, kernel_size=(5, 9, 9), stride=1, padding=(2, 4, 4))
+            n_4 = F.avg_pool3d(n_4, kernel_size=(5, 9, 9), stride=1, padding=(2, 4, 4))
+        d_4 = torch.where(w_4 > 1e-4, n_4 / w_4.clamp_min(1e-4), torch.full_like(n_4, d_ct))
+        d_ct_field = F.interpolate(d_4, size=(R, Z, T), mode="trilinear", align_corners=True)[0, 0]
+
+    # Optional per-voxel Exception-1 umbilicus radial sign field U_flat(r, z, t)
+    u_flat: torch.Tensor | None = None
+    if umbilicus_zyx is not None and origin_zyx is not None and len(umbilicus_zyx) > 0:
+        G = 32
+        zs = np.linspace(origin_zyx[0], origin_zyx[0] + R - 1, G)
+        ys = np.linspace(origin_zyx[1], origin_zyx[1] + Z - 1, G)
+        xs = np.linspace(origin_zyx[2], origin_zyx[2] + T - 1, G)
+        u_z = umbilicus_zyx[:, 0]
+        u_y_g = np.interp(zs, u_z, umbilicus_zyx[:, 1])
+        u_x_g = np.interp(zs, u_z, umbilicus_zyx[:, 2])
+        dy = u_y_g[:, None, None] - ys[None, :, None]
+        dx = u_x_g[:, None, None] - xs[None, None, :]
+        dist = np.sqrt(dy * dy + dx * dx) + 1e-6
+        u_dot = (e0_zyx[1] * dy + e0_zyx[2] * dx) / dist
+        # Damp directly on top of the umbilicus point (< 12 vox radius)
+        u_dot = u_dot * np.clip(dist / 12.0, 0.0, 1.0)
+        u_zyx = F.interpolate(
+            torch.from_numpy(u_dot.astype(np.float32))[None, None].to(device),
+            size=(R, Z, T),
+            mode="trilinear",
+            align_corners=True,
+        )[0, 0]
+        u_rzt = _rotate_volume_gpu(u_zyx, rot_33, inverse=False)
+        u_flat = _warp_along_r_gpu(u_rzt, h_ZT) if h_ZT is not None else u_rzt
+
+    score_rev = 0.5 * d_ct_field - (3.0 * u_flat if u_flat is not None else 0.0)
+
+    is_mixed = False
+    if is_pk is not None and n_pk >= 400:
+        sc_pk = score_rev[8:-8][is_pk]
+        frac_pos = float((sc_pk > 1.2).float().mean().item())
+        frac_neg = float((sc_pk < -1.2).float().mean().item())
+        is_mixed = min(frac_pos, frac_neg) >= 0.14
+
+    return d_ct, n_pk, score_rev, is_mixed
+
+
 def _sharp_recto_ridge_gate(
     m7_RZT: torch.Tensor,
     *,
@@ -474,37 +671,24 @@ def _sharp_recto_ridge_gate(
     m7_ceil: float = 0.25,
     half_width: float = 1.5,
 ) -> torch.Tensor:
-    """Build a crisp single-sheet recto gate along R that kills neighboring-sheet bleed.
-
-    Combines:
-      1. Soft m7 sheet presence (avoids punching black holes when m7 dips to ~0.15)
-      2. 1D local ridge prominence along R (suppresses thick ~5-vox halo between sheets!)
-    """
-    # Soft presence in [0, 1]
+    """Build a crisp single-sheet recto gate along R that kills neighboring-sheet bleed."""
     soft_presence = ((m7_RZT - m7_floor) / max(1e-4, m7_ceil - m7_floor)).clamp(0.0, 1.0)
-
-    # Local 1D prominence along R: compare m7(r) against max in +-4 voxels along R
-    # Voxels within +-half_width of a local 1D peak along R stay near 1.0; valley/halo drops to 0.
     m7_5d = m7_RZT[None, None]
-    # Smooth slightly along R (sigma=0.7) for stable peak finding
     k1 = torch.tensor([0.2, 0.6, 0.2], device=m7_RZT.device, dtype=torch.float32).view(1, 1, 3, 1, 1)
     s_r = F.conv3d(F.pad(m7_5d, (0, 0, 0, 0, 1, 1), mode="replicate"), k1)[0, 0]
 
-    # Exact 1D peaks along R
     is_peak = torch.zeros_like(s_r, dtype=torch.bool)
     is_peak[1:-1] = (s_r[1:-1] >= s_r[:-2]) & (s_r[1:-1] > s_r[2:]) & (s_r[1:-1] > m7_floor)
 
-    # Convolve peaks with narrow 1D Gaussian along R (width = half_width -> sharp +-1.5 vox sheet!)
     rad = int(np.ceil(half_width * 2.0))
     dr = torch.arange(-rad, rad + 1, device=m7_RZT.device, dtype=torch.float32)
     g1 = torch.exp(-0.5 * (dr / max(0.5, half_width * 0.7)) ** 2).view(1, 1, -1, 1, 1)
     ridge_band = F.conv3d(F.pad(is_peak.float()[None, None], (0, 0, 0, 0, rad, rad)), g1)[0, 0].clamp(0.0, 1.0)
-
     return soft_presence * ridge_band
 
 
 class RectoLift3DEngine:
-    """Blackwell-accelerated crop-local 3D ink detector (v0.3)."""
+    """Blackwell-accelerated crop-local 3D ink detector (v0.9)."""
 
     def __init__(self, config: RectoLiftConfig | None = None) -> None:
         self.cfg = config or RectoLiftConfig()
@@ -529,6 +713,7 @@ class RectoLift3DEngine:
             self.readers.append((m, float(weight / total_w), Path(ckpt_path).stem))
 
         self.reader_v5: torch.nn.Module | None = None
+        self.reader_v5_raw: torch.nn.Module | None = None
         if self.cfg.reader_v5_ckpt:
             import sys
             rv5_src = str(Path(__file__).resolve().parent.parent / "ext_reader_v5" / "src")
@@ -539,15 +724,31 @@ class RectoLift3DEngine:
             assert ck.get("clean_room_legal_trackA", False), (
                 f"COMPLIANCE GUARD: {self.cfg.reader_v5_ckpt} is NOT flagged clean_room_legal_trackA=True!"
             )
-            self.reader_v5 = _load_rv5(self.cfg.reader_v5_ckpt, device=str(self.device))
+            self.reader_v5_raw = _load_rv5(self.cfg.reader_v5_ckpt, device=str(self.device))
             if self.cfg.compile_models and self.device.type == "cuda":
-                self.reader_v5 = torch.compile(self.reader_v5, dynamic=False)
+                self.reader_v5 = torch.compile(self.reader_v5_raw, dynamic=False)
+            else:
+                self.reader_v5 = self.reader_v5_raw
 
     def _predict_surface_m7(self, ct_crop_DHW: torch.Tensor) -> torch.Tensor:
+        D, H, W = ct_crop_DHW.shape
         x = (torch.clamp(ct_crop_DHW.float(), M7_CLIP_MIN, M7_CLIP_MAX) - M7_MEAN) / M7_STD
+        pd, ph, pw = (-D) % 32, (-H) % 32, (-W) % 32
+        x5 = x[None, None]
+        if pd > 0 or ph > 0 or pw > 0:
+            x5 = F.pad(x5, (0, pw, 0, ph, 0, pd), mode="reflect")
         with torch.no_grad(), torch.autocast(self.device.type, dtype=torch.bfloat16):
-            logits = self.m7_net(x[None, None])
-            return torch.softmax(logits.float(), dim=1)[0, 1]
+            logits = self.m7_net(x5)
+            return torch.softmax(logits.float(), dim=1)[0, 1, :D, :H, :W]
+
+    def _desmooth_reader_prob(self, logits: torch.Tensor, stem: str) -> torch.Tensor:
+        p = torch.sigmoid(logits)
+        if not self.cfg.desmooth_readers:
+            return p
+        # argus-v3 & reader-v3: LabelSmoothedDCAndBCELoss(0.5) -> [0.25, 0.75]
+        # reader-v4: BrierNNPULoss(y_lo=0.25, y_hi=0.82) -> blank floor ~0.25
+        b_i, s_i = (0.24, 0.58) if "reader-v4" in stem else (0.23, 0.57)
+        return ((p - b_i) / s_i).clamp(0.0, 1.0).pow(1.15)
 
     def _run_dense_sweep(
         self,
@@ -556,51 +757,141 @@ class RectoLift3DEngine:
         r_centers: list[int],
         *,
         rev: bool = False,
+        ct_rzt: torch.Tensor | None = None,
+        in_bounds_rzt: torch.Tensor | None = None,
+        h_fields: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        include_rv5_inline: bool = True,
     ) -> torch.Tensor:
         K = len(r_centers)
-        Z, T = ct_flat_RZT.shape[1], ct_flat_RZT.shape[2]
+        R, Z, T = ct_flat_RZT.shape
         device = self.device
         bs = self.cfg.reader_batch_size
         out_KZT = torch.zeros((K, Z, T), device=device, dtype=torch.float32)
 
+        use_ortho = bool(
+            self.cfg.orthogonal_ray_sampling
+            and ct_rzt is not None
+            and in_bounds_rzt is not None
+            and h_fields is not None
+        )
+        pad_z64 = (-Z) % 64
+        pad_t64 = (-T) % 64
+
         for i in range(0, K, bs):
             rc_b = r_centers[i : i + bs]
             actual = len(rc_b)
-            # Stack 17 slices centered on r_c (+ optional shift average)
             acc_batch = torch.zeros((actual, Z, T), device=device, dtype=torch.float32)
             shifts = self.cfg.depth_shift_eval
             for sh in shifts:
-                st = torch.stack([ct_flat_RZT[r - 8 + sh : r + 9 + sh] for r in rc_b], dim=0).unsqueeze(1)
-                vm = torch.stack([in_bounds_RZT[r - 8 + sh : r + 9 + sh] for r in rc_b], dim=0).unsqueeze(1)
+                if use_ortho:
+                    deltas = torch.arange(-8 + sh, 9 + sh, device=device, dtype=torch.float32)
+                    st, vm = _sample_ortho_ray_stack(ct_rzt, in_bounds_rzt, h_fields, rc_b, deltas)
+                else:
+                    st = torch.stack([ct_flat_RZT[r - 8 + sh : r + 9 + sh] for r in rc_b], dim=0).unsqueeze(1)
+                    vm = torch.stack([in_bounds_RZT[r - 8 + sh : r + 9 + sh] for r in rc_b], dim=0).unsqueeze(1)
                 if rev:
                     st = torch.flip(st, dims=(2,))
                     vm = torch.flip(vm, dims=(2,))
                 norm = masked_robust_mad_gpu(st, vm)
                 if actual < bs:
                     norm = torch.cat([norm, torch.zeros((bs - actual, *norm.shape[1:]), device=device)], dim=0)
+                if pad_z64 > 0 or pad_t64 > 0:
+                    norm_in = F.pad(norm, (0, pad_t64, 0, pad_z64, 0, 0), mode="reflect")
+                else:
+                    norm_in = norm
 
-                for reader_net, weight, _ in self.readers:
+                for reader_net, weight, stem in self.readers:
                     with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16):
-                        y = reader_net(norm)
-                        logits = (y["ink"][:actual, 0].float() if isinstance(y, dict) else y[:actual, 0].float())
+                        y = reader_net(norm_in)
+                        logits = (y["ink"][:actual, 0, :Z, :T].float() if isinstance(y, dict) else y[:actual, 0, :Z, :T].float())
                         if self.cfg.tta_flips:
-                            y_h = reader_net(torch.flip(norm, dims=(-1,)))
-                            l_h = torch.flip((y_h["ink"][:actual, 0].float() if isinstance(y_h, dict) else y_h[:actual, 0].float()), dims=(-1,))
+                            y_h = reader_net(torch.flip(norm_in, dims=(-1,)))
+                            l_h_full = y_h["ink"][:actual, 0].float() if isinstance(y_h, dict) else y_h[:actual, 0].float()
+                            l_h = torch.flip(l_h_full, dims=(-1,))[:, :Z, :T]
                             logits = 0.5 * (logits + l_h)
-                        acc_batch += (weight / len(shifts)) * torch.sigmoid(logits)
+                        acc_batch += (weight / len(shifts)) * self._desmooth_reader_prob(logits, stem)
             out_KZT[i : i + actual] = acc_batch
 
-        # Optional clean-room ReaderV5-Legal 21-layer 3D AutoFocus blend (focus-gated by |dz|!)
-        if self.reader_v5 is not None and self.cfg.reader_v5_weight > 0.0:
+        # Legacy inline ReaderV5-Legal focus-gated blend (only when dz splatting is disabled or caller wants K-grid)
+        if include_rv5_inline and self.reader_v5 is not None and self.cfg.reader_v5_weight > 0.0 and not self.cfg.reader_v5_dz_splat:
             rv5_w = float(np.clip(self.cfg.reader_v5_weight, 0.0, 1.0))
             rv5_bs = min(bs, 4)
             rv5_out = torch.zeros((K, Z, T), device=device, dtype=torch.float32)
-            R = ct_flat_RZT.shape[0]
             sig = max(0.5, float(self.cfg.reader_v5_focus_sigma))
+            pad_z32 = (-Z) % 32
+            pad_t32 = (-T) % 32
+            deltas21 = torch.arange(-10, 11, device=device, dtype=torch.float32)
             for i in range(0, K, rv5_bs):
                 rc_b = r_centers[i : i + rv5_bs]
                 actual = len(rc_b)
-                # Build 21-slice stack centered at r_c (border-clamped near edges)
+                if use_ortho:
+                    st, vm = _sample_ortho_ray_stack(ct_rzt, in_bounds_rzt, h_fields, rc_b, deltas21)
+                else:
+                    sts, vms = [], []
+                    for r in rc_b:
+                        idx = torch.arange(r - 10, r + 11, device=device).clamp(0, R - 1)
+                        sts.append(ct_flat_RZT[idx])
+                        vms.append(in_bounds_RZT[idx])
+                    st = torch.stack(sts, dim=0).unsqueeze(1)
+                    vm = torch.stack(vms, dim=0).unsqueeze(1)
+                if rev:
+                    st = torch.flip(st, dims=(2,))
+                    vm = torch.flip(vm, dims=(2,))
+                norm = masked_robust_mad_gpu(st, vm).clamp(-6.0, 6.0)
+                if actual < rv5_bs:
+                    norm = torch.cat([norm, torch.zeros((rv5_bs - actual, *norm.shape[1:]), device=device)], dim=0)
+                if pad_z32 > 0 or pad_t32 > 0:
+                    norm = F.pad(norm, (0, pad_t32, 0, pad_z32, 0, 0), mode="reflect")
+                with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16):
+                    lg, dz = self.reader_v5(norm)
+                    p_rv5 = torch.sigmoid(lg[:actual, 0, :Z, :T].float())
+                    dz_a = dz[:actual, 0, :Z, :T].float()
+                    focus_w = torch.exp(-0.5 * (dz_a / sig) ** 2)
+                    rv5_out[i : i + actual] = p_rv5 * focus_w
+            out_KZT = (1.0 - rv5_w) * out_KZT + rv5_w * rv5_out
+
+        return out_KZT
+
+    def _run_reader_v5_dz_splat(
+        self,
+        ct_flat_RZT: torch.Tensor,
+        in_bounds_RZT: torch.Tensor,
+        r_centers: list[int],
+        *,
+        rev: bool = False,
+        ct_rzt: torch.Tensor | None = None,
+        in_bounds_rzt: torch.Tensor | None = None,
+        h_fields: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Sub-voxel AutoFocus dz bilinear splatting onto full `(R, Z, T)` grid (mod-32 safe!).
+
+        Snaps each slice prediction directly onto `r* = r_c + (-1 if rev else +1) * dz_a`,
+        collapsing ReaderV5-Legal into a ~1.5-vox razor film while correcting Poisson drift!
+        """
+        assert self.reader_v5 is not None
+        R, Z, T = ct_flat_RZT.shape
+        device = self.device
+        rv5_bs = min(self.cfg.reader_batch_size, 4)
+        rv5_acc = torch.zeros((R, Z, T), device=device, dtype=torch.float32)
+        rv5_wacc = torch.zeros((R, Z, T), device=device, dtype=torch.float32)
+
+        use_ortho = bool(
+            self.cfg.orthogonal_ray_sampling
+            and ct_rzt is not None
+            and in_bounds_rzt is not None
+            and h_fields is not None
+        )
+        pad_z32 = (-Z) % 32
+        pad_t32 = (-T) % 32
+        s_pol = -1.0 if rev else 1.0
+        deltas21 = torch.arange(-10, 11, device=device, dtype=torch.float32)
+
+        for i in range(0, len(r_centers), rv5_bs):
+            rc_b = r_centers[i : i + rv5_bs]
+            actual = len(rc_b)
+            if use_ortho:
+                st, vm = _sample_ortho_ray_stack(ct_rzt, in_bounds_rzt, h_fields, rc_b, deltas21)
+            else:
                 sts, vms = [], []
                 for r in rc_b:
                     idx = torch.arange(r - 10, r + 11, device=device).clamp(0, R - 1)
@@ -608,22 +899,382 @@ class RectoLift3DEngine:
                     vms.append(in_bounds_RZT[idx])
                 st = torch.stack(sts, dim=0).unsqueeze(1)
                 vm = torch.stack(vms, dim=0).unsqueeze(1)
-                if rev:
-                    st = torch.flip(st, dims=(2,))
-                    vm = torch.flip(vm, dims=(2,))
-                norm = masked_robust_mad_gpu(st, vm).clamp(-6.0, 6.0)
-                if actual < rv5_bs:
-                    norm = torch.cat([norm, torch.zeros((rv5_bs - actual, *norm.shape[1:]), device=device)], dim=0)
-                with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16):
-                    lg, dz = self.reader_v5(norm)
-                    p_rv5 = torch.sigmoid(lg[:actual, 0].float())
-                    dz_a = dz[:actual, 0].float()
-                    # AutoFocus in-plane gating: full weight when |dz| ~ 0, suppresses off-sheet bleed!
-                    focus_w = torch.exp(-0.5 * (dz_a / sig) ** 2)
-                    rv5_out[i : i + actual] = p_rv5 * focus_w
-            out_KZT = (1.0 - rv5_w) * out_KZT + rv5_w * rv5_out
+            if rev:
+                st = torch.flip(st, dims=(2,))
+                vm = torch.flip(vm, dims=(2,))
+            norm = masked_robust_mad_gpu(st, vm).clamp(-6.0, 6.0)
+            if actual < rv5_bs:
+                norm = torch.cat([norm, torch.zeros((rv5_bs - actual, *norm.shape[1:]), device=device)], dim=0)
+            if pad_z32 > 0 or pad_t32 > 0:
+                norm = F.pad(norm, (0, pad_t32, 0, pad_z32, 0, 0), mode="reflect")
+            with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16):
+                lg, dz = self.reader_v5(norm)
+                p_rv5 = torch.sigmoid(lg[:actual, 0, :Z, :T].float())
+                dz_a = dz[:actual, 0, :Z, :T].float()
 
-        return out_KZT
+            rc_t = torch.tensor(rc_b, device=device, dtype=torch.float32).view(actual, 1, 1)
+            r_star = rc_t + s_pol * dz_a
+            gate = (dz_a.abs() <= 3.5).float() * (r_star >= 0.0).float() * (r_star <= float(R - 1) - 1e-3).float()
+            r_fl = r_star.floor().long().clamp(0, R - 2)
+            frac = (r_star - r_fl.float()).clamp(0.0, 1.0)
+            w0 = (1.0 - frac) * gate
+            w1 = frac * gate
+            rv5_acc.scatter_add_(0, r_fl, p_rv5 * w0)
+            rv5_acc.scatter_add_(0, r_fl + 1, p_rv5 * w1)
+            rv5_wacc.scatter_add_(0, r_fl, w0)
+            rv5_wacc.scatter_add_(0, r_fl + 1, w1)
+
+        return torch.where(rv5_wacc > 1e-3, rv5_acc / rv5_wacc.clamp_min(0.45), torch.zeros_like(rv5_acc))
+
+    def _probe_reader_v5_side(
+        self,
+        ct_flat_RZT: torch.Tensor,
+        in_bounds_RZT: torch.Tensor,
+        m7_flat_RZT: torch.Tensor,
+        r_lo: int,
+        r_hi: int,
+    ) -> float | None:
+        """Instant polarity tiebreaker via `reader_v5.side()` (>0 => FWD, <0 => REV)."""
+        if self.reader_v5_raw is None:
+            return None
+        R, Z, T = ct_flat_RZT.shape
+        device = self.device
+        r_prof = (m7_flat_RZT * in_bounds_RZT).mean(dim=(1, 2))
+        cands = list(range(max(10, r_lo), min(R - 10, r_hi), 12))
+        if not cands:
+            return None
+        cands.sort(key=lambda r: float(r_prof[r].item()), reverse=True)
+        pick = cands[:4]
+        sts, vms = [], []
+        for r in pick:
+            idx = torch.arange(r - 10, r + 11, device=device).clamp(0, R - 1)
+            sts.append(ct_flat_RZT[idx])
+            vms.append(in_bounds_RZT[idx])
+        st = torch.stack(sts, dim=0).unsqueeze(1)
+        vm = torch.stack(vms, dim=0).unsqueeze(1)
+        norm = masked_robust_mad_gpu(st, vm).clamp(-6.0, 6.0)
+        pad_z32 = (-Z) % 32
+        pad_t32 = (-T) % 32
+        if pad_z32 > 0 or pad_t32 > 0:
+            norm = F.pad(norm, (0, pad_t32, 0, pad_z32, 0, 0), mode="reflect")
+        with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16):
+            lg_fwd = float(self.reader_v5_raw.side(norm).float().mean().item())
+            lg_rev = float(self.reader_v5_raw.side(torch.flip(norm, dims=(2,))).float().mean().item())
+        return 0.5 * (lg_fwd - lg_rev)
+
+    def _run_p1_block_and_optional_fuse(
+        self,
+        ct_b: torch.Tensor,
+        m7_b: torch.Tensor,
+        p2_b: torch.Tensor | None,
+        *,
+        origin_zyx: tuple[int, int, int] | None,
+        umbilicus_zyx: np.ndarray | None,
+        base_w1: float = 0.65,
+        hole_w1: float = 0.05,
+        valley_w1: float = 0.85,
+        valley_damp: float = 0.12,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
+        """Run Pillar 1 (rotation + Poisson + ortho-ray sweep + optional ReaderV5 splat) & optional P1+P2 fusion."""
+        S = ct_b.shape[0]
+        e0_zyx, has_sign_prior, kappa = _dominant_normal_coherence_zyx(
+            m7_b, origin_zyx=origin_zyx, umbilicus_zyx=umbilicus_zyx
+        )
+        rot_33 = _build_orthonormal_frame(e0_zyx)
+        ct_rzt = _rotate_volume_gpu(ct_b, rot_33, inverse=False)
+        m7_rzt = _rotate_volume_gpu(m7_b, rot_33, inverse=False)
+        in_bounds_rzt = _rotate_volume_gpu(torch.ones_like(ct_b), rot_33, inverse=False) > 0.99
+
+        if self.cfg.poisson_flatten:
+            h_ZT = _estimate_curved_book_heightfield(
+                m7_rzt,
+                passes=self.cfg.poisson_passes,
+                slope_sigma=self.cfg.poisson_slope_sigma,
+                max_shift=self.cfg.poisson_max_shift,
+                r_bands=self.cfg.poisson_r_bands,
+            )
+            ct_flat = _warp_along_r_gpu(ct_rzt, h_ZT)
+            m7_flat = _warp_along_r_gpu(m7_rzt, h_ZT)
+            bounds_flat = _warp_along_r_gpu(in_bounds_rzt.float(), h_ZT) > 0.99
+            h_fields = _precompute_ortho_ray_fields(h_ZT) if self.cfg.orthogonal_ray_sampling else None
+        else:
+            h_ZT = None
+            h_fields = None
+            ct_flat, m7_flat, bounds_flat = ct_rzt, m7_rzt, in_bounds_rzt
+
+        max_sh = max(abs(s) for s in self.cfg.depth_shift_eval)
+        r_lo = 8 + max_sh
+        r_hi = S - 8 - max_sh
+        r_centers = list(range(r_lo, r_hi, self.cfg.sweep_stride))
+        if r_centers[-1] != r_hi - 1:
+            r_centers.append(r_hi - 1)
+        span = r_centers[-1] - r_centers[0] + 1
+
+        use_rv5_splat = bool(
+            self.reader_v5 is not None
+            and self.cfg.reader_v5_weight > 0.0
+            and self.cfg.reader_v5_dz_splat
+        )
+        rv5_w = float(np.clip(self.cfg.reader_v5_weight, 0.0, 1.0))
+
+        def _sweep_full(rev_flag: bool) -> torch.Tensor:
+            pw = self._run_dense_sweep(
+                ct_flat,
+                bounds_flat,
+                r_centers,
+                rev=rev_flag,
+                ct_rzt=ct_rzt,
+                in_bounds_rzt=in_bounds_rzt,
+                h_fields=h_fields,
+                include_rv5_inline=(not use_rv5_splat),
+            )
+            vol_f = torch.zeros((S, S, S), device=self.device, dtype=torch.float32)
+            vol_f[r_centers[0] : r_centers[-1] + 1] = F.interpolate(
+                pw[None, None], size=(span, S, S), mode="trilinear", align_corners=True
+            )[0, 0]
+            if use_rv5_splat:
+                rv5_f = self._run_reader_v5_dz_splat(
+                    ct_flat,
+                    bounds_flat,
+                    r_centers,
+                    rev=rev_flag,
+                    ct_rzt=ct_rzt,
+                    in_bounds_rzt=in_bounds_rzt,
+                    h_fields=h_fields,
+                )
+                vol_f = (1.0 - rv5_w) * vol_f + rv5_w * rv5_f
+            return vol_f
+
+        if self.cfg.fold_aware_polarity:
+            d_ct, n_pk, score_rev, is_mixed = _estimate_fold_aware_polarity_field(
+                ct_flat, m7_flat, bounds_flat, e0_zyx, rot_33, h_ZT, origin_zyx, umbilicus_zyx
+            )
+        else:
+            d_ct, n_pk = _estimate_recto_polarity_ct(ct_flat, m7_flat, bounds_flat)
+            score_rev = None
+            is_mixed = False
+
+        if is_mixed and score_rev is not None:
+            p_f_full = _sweep_full(False)
+            p_r_full = _sweep_full(True)
+            w_rev = torch.sigmoid(score_rev)
+            p1_flat = (1.0 - w_rev) * p_f_full + w_rev * p_r_full
+            e_fwd = float((1.0 - w_rev).mean().item())
+            e_rev = float(w_rev.mean().item())
+            picked_label = "FOLD_MIX"
+        elif n_pk >= 200 and abs(d_ct) >= 3.0:
+            picked_rev = d_ct > 0.0
+            e_fwd = 1.0 if not picked_rev else 0.0
+            e_rev = 1.0 if picked_rev else 0.0
+            picked_label = "CT_REV" if picked_rev else "CT_FWD"
+            p1_flat = _sweep_full(picked_rev)
+        elif has_sign_prior:
+            e_fwd, e_rev = 1.0, 0.0
+            picked_label = "UMB_FWD"
+            p1_flat = _sweep_full(False)
+        else:
+            side_score = self._probe_reader_v5_side(ct_flat, bounds_flat, m7_flat, r_lo, r_hi)
+            if side_score is not None and abs(side_score) >= 0.65:
+                picked_rev = side_score < 0.0
+                e_fwd = 1.0 if not picked_rev else 0.0
+                e_rev = 1.0 if picked_rev else 0.0
+                picked_label = "RV5_REV" if picked_rev else "RV5_FWD"
+                p1_flat = _sweep_full(picked_rev)
+            else:
+                probe_rc = list(range(r_lo, r_hi, max(2, self.cfg.probe_stride)))
+                saved_tta = self.cfg.tta_flips
+                saved_shifts = self.cfg.depth_shift_eval
+                self.cfg.tta_flips = False
+                self.cfg.depth_shift_eval = (0,)
+                try:
+                    pf_probe = self._run_dense_sweep(
+                        ct_flat, bounds_flat, probe_rc, rev=False,
+                        ct_rzt=ct_rzt, in_bounds_rzt=in_bounds_rzt, h_fields=h_fields,
+                        include_rv5_inline=False,
+                    )
+                    pr_probe = self._run_dense_sweep(
+                        ct_flat, bounds_flat, probe_rc, rev=True,
+                        ct_rzt=ct_rzt, in_bounds_rzt=in_bounds_rzt, h_fields=h_fields,
+                        include_rv5_inline=False,
+                    )
+                finally:
+                    self.cfg.tta_flips = saved_tta
+                    self.cfg.depth_shift_eval = saved_shifts
+
+                probe_th = 0.22 if self.cfg.desmooth_readers else 0.38
+                m7_probe = m7_flat[probe_rc]
+                probe_mask = (m7_probe > 0.12) & bounds_flat[probe_rc]
+                e_fwd = float((F.relu(pf_probe - probe_th).square() * probe_mask).sum().item())
+                e_rev = float((F.relu(pr_probe - probe_th).square() * probe_mask).sum().item())
+                snr_ratio = max(e_fwd, e_rev) / max(1.0, min(e_fwd, e_rev))
+                picked_rev = e_rev > e_fwd
+                if snr_ratio < 1.35:
+                    p_f_full = _sweep_full(False)
+                    p_r_full = _sweep_full(True)
+                    wf = e_fwd / max(1e-3, e_fwd + e_rev)
+                    p1_flat = wf * p_f_full + (1.0 - wf) * p_r_full
+                    picked_label = "BLEND"
+                else:
+                    p1_flat = _sweep_full(picked_rev)
+                    picked_label = "REV" if picked_rev else "FWD"
+
+        # Single-sheet recto-locked gating + slab-aware papyrus occupancy mask
+        ct_slab_max = F.max_pool3d(
+            ct_flat[None, None], kernel_size=(7, 1, 1), stride=1, padding=(3, 0, 0)
+        )[0, 0]
+        papyrus_mask = ((ct_slab_max - self.cfg.ct_papyrus_floor) / 15.0).clamp(0.0, 1.0)
+
+        if p2_b is not None or self.cfg.gate_mode == "soft_tol":
+            m7_tol = F.max_pool3d(
+                m7_flat[None, None], kernel_size=(3, 1, 1), stride=1, padding=(1, 0, 0)
+            )[0, 0]
+            soft_g = ((m7_tol - self.cfg.gate_m7_floor) / max(1e-4, self.cfg.gate_m7_ceil - self.cfg.gate_m7_floor)).clamp(0.0, 1.0)
+            p1_flat = p1_flat * (self.cfg.gate_floor_val + (1.0 - self.cfg.gate_floor_val) * soft_g) * papyrus_mask
+        elif self.cfg.gate_mode == "hybrid":
+            m7_tang = _gaussian_blur_2d(m7_flat[:, None], sigma=6.0)[:, 0]
+            m7_filled = torch.maximum(m7_flat, 0.75 * m7_tang)
+            ridge_g = _sharp_recto_ridge_gate(
+                m7_filled, m7_floor=self.cfg.gate_m7_floor, m7_ceil=self.cfg.gate_m7_ceil, half_width=self.cfg.ridge_half_width
+            )
+            soft_g = ((m7_flat - self.cfg.gate_m7_floor) / max(1e-4, self.cfg.gate_m7_ceil - self.cfg.gate_m7_floor)).clamp(0.0, 1.0)
+            p1_flat = p1_flat * (0.65 * ridge_g + 0.35 * soft_g) * papyrus_mask
+        elif self.cfg.gate_mode == "ridge":
+            p1_flat = p1_flat * _sharp_recto_ridge_gate(
+                m7_flat, m7_floor=self.cfg.gate_m7_floor, m7_ceil=self.cfg.gate_m7_ceil, half_width=self.cfg.ridge_half_width
+            ) * papyrus_mask
+        elif self.cfg.gate_mode == "soft":
+            soft_g = ((m7_flat - self.cfg.gate_m7_floor) / max(1e-4, self.cfg.gate_m7_ceil - self.cfg.gate_m7_floor)).clamp(0.0, 1.0)
+            p1_flat = p1_flat * soft_g * papyrus_mask
+
+        if p2_b is not None:
+            p2_rzt = _rotate_volume_gpu(p2_b, rot_33, inverse=False)
+            p2_flat = _warp_along_r_gpu(p2_rzt, h_ZT) if h_ZT is not None else p2_rzt
+            if self.cfg.desmooth_p2:
+                p2_flat = (
+                    (p2_flat - self.cfg.p2_desmooth_floor) / max(1e-4, self.cfg.p2_desmooth_scale)
+                ).clamp(0.0, 1.0).pow(self.cfg.p2_desmooth_gamma)
+            out_flat = fuse_p1_p2_1d_normal_ray_gpu(
+                p1_flat,
+                p2_flat,
+                m7_flat,
+                ct_flat,
+                base_w1=base_w1,
+                hole_w1=hole_w1,
+                valley_w1=valley_w1,
+                valley_damp=valley_damp,
+                voronoi_power=self.cfg.voronoi_power,
+                p1_peak_lock=self.cfg.p1_peak_lock,
+                flatness_gate=self.cfg.flatness_gate_fusion,
+            )
+        else:
+            if self.cfg.p1_peak_lock:
+                p1_rmax = F.max_pool3d(p1_flat[None, None], kernel_size=(7, 1, 1), stride=1, padding=(3, 0, 0))[0, 0]
+                out_flat = (p1_flat * ((p1_flat + 0.05) / (p1_rmax + 0.05)).pow(1.35)).clamp(0.0, 1.0)
+            else:
+                out_flat = p1_flat
+
+        valid_flat = bounds_flat.float()
+        valid_flat[:r_lo] = 0.0
+        valid_flat[r_hi:] = 0.0
+
+        out_rzt = _unwarp_along_r_gpu(out_flat, h_ZT) if h_ZT is not None else out_flat
+        valid_rzt = _unwarp_along_r_gpu(valid_flat, h_ZT) if h_ZT is not None else valid_flat
+        out_zyx = _rotate_volume_gpu(out_rzt, rot_33, inverse=True).clamp(0.0, 1.0)
+        valid_zyx = _rotate_volume_gpu(valid_rzt, rot_33, inverse=True).clamp(0.0, 1.0)
+
+        p1_rzt = _unwarp_along_r_gpu(p1_flat, h_ZT) if h_ZT is not None else p1_flat
+        p1_zyx = _rotate_volume_gpu(p1_rzt, rot_33, inverse=True).clamp(0.0, 1.0)
+
+        dbg = {
+            "e0_zyx": [round(float(x), 3) for x in e0_zyx],
+            "kappa": round(float(kappa), 3),
+            "has_sign_prior": bool(has_sign_prior),
+            "h_span": 0.0 if h_ZT is None else round(float(h_ZT.max().item() - h_ZT.min().item()), 2),
+            "d_ct": round(d_ct, 2),
+            "n_pk": n_pk,
+            "e_fwd": round(e_fwd, 2),
+            "e_rev": round(e_rev, 2),
+            "picked": picked_label,
+        }
+        return out_zyx, valid_zyx, p1_zyx, dbg
+
+    def _run_with_adaptive_octants(
+        self,
+        ct_t: torch.Tensor,
+        m7: torch.Tensor,
+        p2_zyx: torch.Tensor | None,
+        *,
+        origin_zyx: tuple[int, int, int] | None,
+        umbilicus_zyx: np.ndarray | None,
+        base_w1: float = 0.65,
+        hole_w1: float = 0.05,
+        valley_w1: float = 0.85,
+        valley_damp: float = 0.12,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
+        """Run full crop or adaptive `2x2x2` `160^3` octants when normal coherence kappa < 0.78."""
+        S = ct_t.shape[0]
+        _, _, kappa_full = _dominant_normal_coherence_zyx(m7, origin_zyx=origin_zyx, umbilicus_zyx=umbilicus_zyx)
+        oct_s = int(self.cfg.octant_size)
+
+        if self.cfg.adaptive_octants and S >= oct_s + 48 and kappa_full < self.cfg.octant_coherence_thresh:
+            starts = [0, S - oct_s]
+            w1 = torch.hann_window(oct_s, device=self.device, dtype=torch.float32) * 0.95 + 0.05
+            w_oct = w1[:, None, None] * w1[None, :, None] * w1[None, None, :]
+            out_acc = torch.zeros((S, S, S), device=self.device, dtype=torch.float32)
+            p1_acc = torch.zeros((S, S, S), device=self.device, dtype=torch.float32)
+            val_acc = torch.zeros((S, S, S), device=self.device, dtype=torch.float32)
+            w_acc = torch.zeros((S, S, S), device=self.device, dtype=torch.float32)
+            w_val_acc = torch.zeros((S, S, S), device=self.device, dtype=torch.float32)
+            oct_kappas = []
+            picked_counts: dict[str, int] = {}
+            for oz in starts:
+                for oy in starts:
+                    for ox in starts:
+                        sl = (slice(oz, oz + oct_s), slice(oy, oy + oct_s), slice(ox, ox + oct_s))
+                        o_ori = (origin_zyx[0] + oz, origin_zyx[1] + oy, origin_zyx[2] + ox) if origin_zyx is not None else None
+                        out_o, val_o, p1_o, dbg_o = self._run_p1_block_and_optional_fuse(
+                            ct_t[sl],
+                            m7[sl],
+                            p2_zyx[sl] if p2_zyx is not None else None,
+                            origin_zyx=o_ori,
+                            umbilicus_zyx=umbilicus_zyx,
+                            base_w1=base_w1,
+                            hole_w1=hole_w1,
+                            valley_w1=valley_w1,
+                            valley_damp=valley_damp,
+                        )
+                        w_eff = w_oct * (val_o > 0.5).float().clamp_min(0.05)
+                        out_acc[sl] += w_eff * out_o
+                        p1_acc[sl] += w_eff * p1_o
+                        w_acc[sl] += w_eff
+                        val_acc[sl] += w_oct * val_o
+                        w_val_acc[sl] += w_oct
+                        oct_kappas.append(dbg_o["kappa"])
+                        pk_lbl = dbg_o["picked"]
+                        picked_counts[pk_lbl] = picked_counts.get(pk_lbl, 0) + 1
+
+            out_zyx = torch.where(w_acc > 0, out_acc / w_acc.clamp_min(1e-6), torch.zeros_like(out_acc)).clamp(0.0, 1.0)
+            p1_zyx = torch.where(w_acc > 0, p1_acc / w_acc.clamp_min(1e-6), torch.zeros_like(p1_acc)).clamp(0.0, 1.0)
+            valid_zyx = torch.where(w_val_acc > 0, val_acc / w_val_acc.clamp_min(1e-6), torch.zeros_like(val_acc)).clamp(0.0, 1.0)
+            dbg = {
+                "mode": f"OCT8_{oct_s}",
+                "kappa_full": round(float(kappa_full), 3),
+                "kappa_oct_mean": round(float(np.mean(oct_kappas)), 3),
+                "picked": picked_counts,
+            }
+            return out_zyx, valid_zyx, p1_zyx, dbg
+
+        return self._run_p1_block_and_optional_fuse(
+            ct_t,
+            m7,
+            p2_zyx,
+            origin_zyx=origin_zyx,
+            umbilicus_zyx=umbilicus_zyx,
+            base_w1=base_w1,
+            hole_w1=hole_w1,
+            valley_w1=valley_w1,
+            valley_damp=valley_damp,
+        )
 
     def predict_crop(
         self,
@@ -642,287 +1293,38 @@ class RectoLift3DEngine:
         S = ct_t.shape[0]
         assert ct_t.shape == (S, S, S), f"Expected cubic crop, got {ct_t.shape}"
 
-        # 1. Crop-local surface_m7 prediction
         m7 = self._predict_surface_m7(ct_t)
-
-        # 2. Dominant 3D normal & canonical rotation
-        e0_zyx, has_sign_prior = _dominant_normal_zyx(m7, origin_zyx=origin_zyx, umbilicus_zyx=umbilicus_zyx)
-        rot_33 = _build_orthonormal_frame(e0_zyx)
-        ct_rzt = _rotate_volume_gpu(ct_t, rot_33, inverse=False)
-        m7_rzt = _rotate_volume_gpu(m7, rot_33, inverse=False)
-        in_bounds_rzt = _rotate_volume_gpu(torch.ones_like(ct_t), rot_33, inverse=False) > 0.99
-
-        # 3. Iterative 2D-FFT Poisson curved-book flattening (3-band R-varying curvature!)
-        if self.cfg.poisson_flatten:
-            h_ZT = _estimate_curved_book_heightfield(
-                m7_rzt,
-                passes=self.cfg.poisson_passes,
-                slope_sigma=self.cfg.poisson_slope_sigma,
-                max_shift=self.cfg.poisson_max_shift,
-                r_bands=self.cfg.poisson_r_bands,
-            )
-            ct_flat = _warp_along_r_gpu(ct_rzt, h_ZT)
-            m7_flat = _warp_along_r_gpu(m7_rzt, h_ZT)
-            bounds_flat = _warp_along_r_gpu(in_bounds_rzt.float(), h_ZT) > 0.99
-        else:
-            h_ZT = None
-            ct_flat, m7_flat, bounds_flat = ct_rzt, m7_rzt, in_bounds_rzt
-
-        # 4. Physics-first recto polarity lock via CT asymmetry at surface_m7 peaks
-        #    (falls back to coarse stride-8 reader probe only if |d_ct| < 3.0 CT units)
-        max_sh = max(abs(s) for s in self.cfg.depth_shift_eval)
-        r_lo = 8 + max_sh
-        r_hi = S - 8 - max_sh
-
-        d_ct, n_pk = _estimate_recto_polarity_ct(ct_flat, m7_flat, bounds_flat)
-        r_centers = list(range(r_lo, r_hi, self.cfg.sweep_stride))
-        if r_centers[-1] != r_hi - 1:
-            r_centers.append(r_hi - 1)
-
-        if n_pk >= 200 and abs(d_ct) >= 3.0:
-            picked_rev = d_ct > 0.0
-            e_fwd = 1.0 if not picked_rev else 0.0
-            e_rev = 1.0 if picked_rev else 0.0
-            snr_ratio = 999.0
-            picked_label = "CT_REV" if picked_rev else "CT_FWD"
-            p_win = self._run_dense_sweep(ct_flat, bounds_flat, r_centers, rev=picked_rev)
-        elif has_sign_prior:
-            picked_rev = False
-            e_fwd, e_rev, snr_ratio = 1.0, 0.0, 999.0
-            picked_label = "UMB_FWD"
-            p_win = self._run_dense_sweep(ct_flat, bounds_flat, r_centers, rev=False)
-        else:
-            probe_rc = list(range(r_lo, r_hi, max(2, self.cfg.probe_stride)))
-            saved_tta = self.cfg.tta_flips
-            saved_shifts = self.cfg.depth_shift_eval
-            self.cfg.tta_flips = False
-            self.cfg.depth_shift_eval = (0,)
-            try:
-                pf_probe = self._run_dense_sweep(ct_flat, bounds_flat, probe_rc, rev=False)
-                pr_probe = self._run_dense_sweep(ct_flat, bounds_flat, probe_rc, rev=True)
-            finally:
-                self.cfg.tta_flips = saved_tta
-                self.cfg.depth_shift_eval = saved_shifts
-
-            m7_probe = m7_flat[probe_rc]
-            probe_mask = (m7_probe > 0.12) & bounds_flat[probe_rc]
-            e_fwd = float((F.relu(pf_probe - 0.38).square() * probe_mask).sum().item())
-            e_rev = float((F.relu(pr_probe - 0.38).square() * probe_mask).sum().item())
-            snr_ratio = max(e_fwd, e_rev) / max(1.0, min(e_fwd, e_rev))
-            picked_rev = e_rev > e_fwd
-            if snr_ratio < 1.35:
-                p_f = self._run_dense_sweep(ct_flat, bounds_flat, r_centers, rev=False)
-                p_r = self._run_dense_sweep(ct_flat, bounds_flat, r_centers, rev=True)
-                wf = e_fwd / max(1e-3, e_fwd + e_rev)
-                p_win = wf * p_f + (1.0 - wf) * p_r
-                picked_label = "BLEND"
-            else:
-                p_win = self._run_dense_sweep(ct_flat, bounds_flat, r_centers, rev=picked_rev)
-                picked_label = "REV" if picked_rev else "FWD"
-
-        # 5. Interpolate dense R-grid back to full (S, S, S)
-        ink_flat = torch.zeros((S, S, S), device=self.device, dtype=torch.float32)
-        span = r_centers[-1] - r_centers[0] + 1
-        ink_flat[r_centers[0] : r_centers[-1] + 1] = F.interpolate(
-            p_win[None, None], size=(span, S, S), mode="trilinear", align_corners=True
-        )[0, 0]
-
-        # 6. Single-sheet recto-locked gating + slab-aware papyrus occupancy mask
-        # Use local +-3 voxel max along R so the air-papyrus recto interface is NEVER cut out!
-        ct_slab_max = F.max_pool3d(
-            ct_flat[None, None], kernel_size=(7, 1, 1), stride=1, padding=(3, 0, 0)
-        )[0, 0]
-        papyrus_mask = ((ct_slab_max - self.cfg.ct_papyrus_floor) / 15.0).clamp(0.0, 1.0)
-        if self.cfg.gate_mode == "soft_tol":
-            # +-1 voxel R-tolerance catches sub-voxel m7 shifts without widening bleed at +-6 vox!
-            m7_tol = F.max_pool3d(
-                m7_flat[None, None], kernel_size=(3, 1, 1), stride=1, padding=(1, 0, 0)
-            )[0, 0]
-            soft_g = ((m7_tol - self.cfg.gate_m7_floor) / max(1e-4, self.cfg.gate_m7_ceil - self.cfg.gate_m7_floor)).clamp(0.0, 1.0)
-            gate = (self.cfg.gate_floor_val + (1.0 - self.cfg.gate_floor_val) * soft_g) * papyrus_mask
-            ink_flat = ink_flat * gate
-        elif self.cfg.gate_mode == "hybrid":
-            m7_tang = _gaussian_blur_2d(m7_flat[:, None], sigma=6.0)[:, 0]
-            m7_filled = torch.maximum(m7_flat, 0.75 * m7_tang)
-            ridge_g = _sharp_recto_ridge_gate(
-                m7_filled,
-                m7_floor=self.cfg.gate_m7_floor,
-                m7_ceil=self.cfg.gate_m7_ceil,
-                half_width=self.cfg.ridge_half_width,
-            )
-            soft_g = ((m7_flat - self.cfg.gate_m7_floor) / max(1e-4, self.cfg.gate_m7_ceil - self.cfg.gate_m7_floor)).clamp(0.0, 1.0)
-            gate = (0.65 * ridge_g + 0.35 * soft_g) * papyrus_mask
-            ink_flat = ink_flat * gate
-        elif self.cfg.gate_mode == "ridge":
-            gate = _sharp_recto_ridge_gate(
-                m7_flat,
-                m7_floor=self.cfg.gate_m7_floor,
-                m7_ceil=self.cfg.gate_m7_ceil,
-                half_width=self.cfg.ridge_half_width,
-            ) * papyrus_mask
-            ink_flat = ink_flat * gate
-        elif self.cfg.gate_mode == "soft":
-            gate = ((m7_flat - self.cfg.gate_m7_floor) / max(1e-4, self.cfg.gate_m7_ceil - self.cfg.gate_m7_floor)).clamp(0.0, 1.0) * papyrus_mask
-            ink_flat = ink_flat * gate
-
-        # 7. Unwarp curved-book heightfield & inverse-rotate back to original (Z, Y, X)
-        # Also unwarp valid-sweep mask so clipped corners get ZERO weight during Hann tiling!
-        valid_flat = bounds_flat.float()
-        valid_flat[:r_lo] = 0.0
-        valid_flat[r_hi:] = 0.0
-        ink_rzt = _unwarp_along_r_gpu(ink_flat, h_ZT) if h_ZT is not None else ink_flat
-        valid_rzt = _unwarp_along_r_gpu(valid_flat, h_ZT) if h_ZT is not None else valid_flat
-        ink_zyx = _rotate_volume_gpu(ink_rzt, rot_33, inverse=True).clamp(0.0, 1.0)
-        valid_zyx = _rotate_volume_gpu(valid_rzt, rot_33, inverse=True).clamp(0.0, 1.0)
+        ink_zyx, valid_zyx, _, dbg = self._run_with_adaptive_octants(
+            ct_t, m7, None, origin_zyx=origin_zyx, umbilicus_zyx=umbilicus_zyx
+        )
         out_np = ink_zyx.cpu().numpy()
-        valid_np = valid_zyx.cpu().numpy()
-
         if return_debug:
-            dbg: dict[str, Any] = {
-                "e0_zyx": [round(float(x), 3) for x in e0_zyx],
-                "has_sign_prior": bool(has_sign_prior),
-                "h_span": 0.0 if h_ZT is None else round(float(h_ZT.max().item() - h_ZT.min().item()), 2),
-                "d_ct": round(d_ct, 2),
-                "n_pk": n_pk,
-                "e_fwd": round(e_fwd, 1),
-                "e_rev": round(e_rev, 1),
-                "picked": picked_label,
-                "max_prob": round(float(out_np.max()), 4),
-                "valid_zyx": valid_np,
-                "m7_zyx": m7.cpu().numpy(),
-            }
+            dbg["max_prob"] = round(float(out_np.max()), 4)
+            dbg["valid_zyx"] = valid_zyx.cpu().numpy()
+            dbg["m7_zyx"] = m7.cpu().numpy()
             return out_np, dbg
         return out_np
 
     @torch.no_grad()
-    def predict_crop_ensemble(
+    def _predict_p2_inside_crop(
         self,
-        ct_crop_DHW: np.ndarray | torch.Tensor,
+        ct_t: torch.Tensor,
         p2_model: torch.nn.Module,
-        origin_zyx: tuple[int, int, int] | None = None,
-        umbilicus_zyx: np.ndarray | None = None,
         *,
         p2_sub_size: int = 128,
         p2_tta_flips: bool = False,
-        base_w1: float = 0.58,
-        hole_w1: float = 0.06,
-        valley_w1: float = 0.85,
-        valley_damp: float = 0.12,
-        return_debug: bool = False,
-    ) -> np.ndarray | tuple[np.ndarray, dict[str, Any]]:
-        """100% strictly crop-local (<= 2.5 mm) Pillar 1 + Pillar 2 + 1D normal-ray fusion.
-
-        ZERO information crosses crop boundaries; across crops ONLY Exception 2 3D Hann
-        weighted averaging is performed.
-        """
+    ) -> torch.Tensor:
+        """Run Pillar 2 strictly inside the single `S^3` crop (standard 27x128^3 or dual-scale 1xS^3 + 8x128^3)."""
         from pillar2.model_dinovol_ink3d import normalize_ct_robust_gpu
 
-        ct_t = (
-            ct_crop_DHW.to(self.device, dtype=torch.float32)
-            if isinstance(ct_crop_DHW, torch.Tensor)
-            else torch.from_numpy(np.asarray(ct_crop_DHW, dtype=np.float32)).to(self.device)
-        )
         S = ct_t.shape[0]
-        assert ct_t.shape == (S, S, S), f"Expected cubic crop, got {ct_t.shape}"
-
-        # 1. Pillar 1 strictly inside this S^3 crop
-        m7 = self._predict_surface_m7(ct_t)
-        e0_zyx, has_sign_prior = _dominant_normal_zyx(m7, origin_zyx=origin_zyx, umbilicus_zyx=umbilicus_zyx)
-        rot_33 = _build_orthonormal_frame(e0_zyx)
-        ct_rzt = _rotate_volume_gpu(ct_t, rot_33, inverse=False)
-        m7_rzt = _rotate_volume_gpu(m7, rot_33, inverse=False)
-        in_bounds_rzt = _rotate_volume_gpu(torch.ones_like(ct_t), rot_33, inverse=False) > 0.99
-
-        if self.cfg.poisson_flatten:
-            h_ZT = _estimate_curved_book_heightfield(
-                m7_rzt,
-                passes=self.cfg.poisson_passes,
-                slope_sigma=self.cfg.poisson_slope_sigma,
-                max_shift=self.cfg.poisson_max_shift,
-                r_bands=self.cfg.poisson_r_bands,
-            )
-            ct_flat = _warp_along_r_gpu(ct_rzt, h_ZT)
-            m7_flat = _warp_along_r_gpu(m7_rzt, h_ZT)
-            bounds_flat = _warp_along_r_gpu(in_bounds_rzt.float(), h_ZT) > 0.99
-        else:
-            h_ZT = None
-            ct_flat, m7_flat, bounds_flat = ct_rzt, m7_rzt, in_bounds_rzt
-
-        max_sh = max(abs(s) for s in self.cfg.depth_shift_eval)
-        r_lo = 8 + max_sh
-        r_hi = S - 8 - max_sh
-
-        d_ct, n_pk = _estimate_recto_polarity_ct(ct_flat, m7_flat, bounds_flat)
-        r_centers = list(range(r_lo, r_hi, self.cfg.sweep_stride))
-        if r_centers[-1] != r_hi - 1:
-            r_centers.append(r_hi - 1)
-
-        if n_pk >= 200 and abs(d_ct) >= 3.0:
-            picked_rev = d_ct > 0.0
-            e_fwd = 1.0 if not picked_rev else 0.0
-            e_rev = 1.0 if picked_rev else 0.0
-            snr_ratio = 999.0
-            picked_label = "CT_REV" if picked_rev else "CT_FWD"
-            p_win = self._run_dense_sweep(ct_flat, bounds_flat, r_centers, rev=picked_rev)
-        elif has_sign_prior:
-            picked_rev = False
-            e_fwd, e_rev, snr_ratio = 1.0, 0.0, 999.0
-            picked_label = "UMB_FWD"
-            p_win = self._run_dense_sweep(ct_flat, bounds_flat, r_centers, rev=False)
-        else:
-            probe_rc = list(range(r_lo, r_hi, max(2, self.cfg.probe_stride)))
-            saved_tta = self.cfg.tta_flips
-            saved_shifts = self.cfg.depth_shift_eval
-            self.cfg.tta_flips = False
-            self.cfg.depth_shift_eval = (0,)
-            try:
-                pf_probe = self._run_dense_sweep(ct_flat, bounds_flat, probe_rc, rev=False)
-                pr_probe = self._run_dense_sweep(ct_flat, bounds_flat, probe_rc, rev=True)
-            finally:
-                self.cfg.tta_flips = saved_tta
-                self.cfg.depth_shift_eval = saved_shifts
-
-            m7_probe = m7_flat[probe_rc]
-            probe_mask = (m7_probe > 0.12) & bounds_flat[probe_rc]
-            e_fwd = float((F.relu(pf_probe - 0.38).square() * probe_mask).sum().item())
-            e_rev = float((F.relu(pr_probe - 0.38).square() * probe_mask).sum().item())
-            snr_ratio = max(e_fwd, e_rev) / max(1.0, min(e_fwd, e_rev))
-            picked_rev = e_rev > e_fwd
-            if snr_ratio < 1.35:
-                p_f = self._run_dense_sweep(ct_flat, bounds_flat, r_centers, rev=False)
-                p_r = self._run_dense_sweep(ct_flat, bounds_flat, r_centers, rev=True)
-                wf = e_fwd / max(1e-3, e_fwd + e_rev)
-                p_win = wf * p_f + (1.0 - wf) * p_r
-                picked_label = "BLEND"
-            else:
-                p_win = self._run_dense_sweep(ct_flat, bounds_flat, r_centers, rev=picked_rev)
-                picked_label = "REV" if picked_rev else "FWD"
-
-        p1_flat = torch.zeros((S, S, S), device=self.device, dtype=torch.float32)
-        span = r_centers[-1] - r_centers[0] + 1
-        p1_flat[r_centers[0] : r_centers[-1] + 1] = F.interpolate(
-            p_win[None, None], size=(span, S, S), mode="trilinear", align_corners=True
-        )[0, 0]
-
-        ct_slab_max = F.max_pool3d(
-            ct_flat[None, None], kernel_size=(7, 1, 1), stride=1, padding=(3, 0, 0)
-        )[0, 0]
-        papyrus_mask = ((ct_slab_max - self.cfg.ct_papyrus_floor) / 15.0).clamp(0.0, 1.0)
-        m7_tol = F.max_pool3d(
-            m7_flat[None, None], kernel_size=(3, 1, 1), stride=1, padding=(1, 0, 0)
-        )[0, 0]
-        soft_g = ((m7_tol - self.cfg.gate_m7_floor) / max(1e-4, self.cfg.gate_m7_ceil - self.cfg.gate_m7_floor)).clamp(0.0, 1.0)
-        p1_flat = p1_flat * (self.cfg.gate_floor_val + (1.0 - self.cfg.gate_floor_val) * soft_g) * papyrus_mask
-
-        valid_flat = bounds_flat.float()
-        valid_flat[:r_lo] = 0.0
-        valid_flat[r_hi:] = 0.0
-        valid_rzt = _unwarp_along_r_gpu(valid_flat, h_ZT) if h_ZT is not None else valid_flat
-        valid_zyx = _rotate_volume_gpu(valid_rzt, rot_33, inverse=True).clamp(0.0, 1.0)
-
-        # 2. Pillar 2 strictly inside the EXACT SAME S^3 crop via overlapping 128^3 sub-crops
         ps = min(p2_sub_size, S)
-        if S <= ps:
+        flips = [(), (2,), (3,), (4,)] if p2_tta_flips else [()]
+
+        if self.cfg.p2_dual_scale and S > ps and S % 8 == 0:
+            # Dual-scale: 1 full S^3 pass (2.4 mm word-level 3D ViT context!) + 2x2x2=8 ps^3 octant passes!
+            sub_starts = [0, S - ps]
+        elif S <= ps:
             sub_starts = [0]
         elif S <= ps + 80:
             sub_starts = [0, S - ps]
@@ -933,13 +1335,10 @@ class RectoLift3DEngine:
         win_sub = w1_sub[:, None, None] * w1_sub[None, :, None] * w1_sub[None, None, :]
         p2_acc = torch.zeros((S, S, S), device=self.device, dtype=torch.float32)
         p2_wacc = torch.zeros((S, S, S), device=self.device, dtype=torch.float32)
-        flips = [(), (2,), (3,), (4,)] if p2_tta_flips else [()]
 
         for sz in sub_starts:
             for sy in sub_starts:
                 for sx in sub_starts:
-                    if float(valid_zyx[sz : sz + ps, sy : sy + ps, sx : sx + ps].mean().item()) < 0.08:
-                        continue
                     sub_ct = ct_t[sz : sz + ps, sy : sy + ps, sx : sx + ps]
                     if float((sub_ct > 20.0).float().mean().item()) < 0.05:
                         continue
@@ -955,46 +1354,75 @@ class RectoLift3DEngine:
                     p2_acc[sz : sz + ps, sy : sy + ps, sx : sx + ps] += win_sub * p_sub
                     p2_wacc[sz : sz + ps, sy : sy + ps, sx : sx + ps] += win_sub
 
-        p2_zyx = torch.where(p2_wacc > 0, p2_acc / p2_wacc.clamp_min(1e-6), torch.zeros_like(p2_acc))
+        p2_local = torch.where(p2_wacc > 0, p2_acc / p2_wacc.clamp_min(1e-6), torch.zeros_like(p2_acc))
+        del p2_acc, p2_wacc
 
-        # 3. Project P2 into the EXACT SAME flattened (R, Z, T) frame & run 1D normal-ray fusion!
-        p2_rzt = _rotate_volume_gpu(p2_zyx, rot_33, inverse=False)
-        p2_flat = _warp_along_r_gpu(p2_rzt, h_ZT) if h_ZT is not None else p2_rzt
+        if self.cfg.p2_dual_scale and S > ps and S % 8 == 0 and float((ct_t > 20.0).float().mean().item()) >= 0.05:
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+            ct_full = normalize_ct_robust_gpu(ct_t[None, None])
+            p_full = torch.zeros((S, S, S), device=self.device, dtype=torch.float32)
+            for fl in flips:
+                x = torch.flip(ct_full, dims=fl) if fl else ct_full
+                with torch.autocast(self.device.type, dtype=torch.bfloat16):
+                    p = p2_model.predict_crop_stride1(x, n_slabs=max(16, S // 4))[0].float()
+                if fl:
+                    p = torch.flip(p, dims=tuple(ax - 2 for ax in fl))
+                p_full += p / len(flips)
+            return (0.45 * p_full + 0.55 * p2_local).clamp(0.0, 1.0)
 
-        ens_flat = fuse_p1_p2_1d_normal_ray_gpu(
-            p1_flat,
-            p2_flat,
-            m7_flat,
-            ct_flat,
+        return p2_local
+
+    @torch.no_grad()
+    def predict_crop_ensemble(
+        self,
+        ct_crop_DHW: np.ndarray | torch.Tensor,
+        p2_model: torch.nn.Module,
+        origin_zyx: tuple[int, int, int] | None = None,
+        umbilicus_zyx: np.ndarray | None = None,
+        *,
+        p2_sub_size: int = 128,
+        p2_tta_flips: bool = False,
+        base_w1: float = 0.65,
+        hole_w1: float = 0.05,
+        valley_w1: float = 0.85,
+        valley_damp: float = 0.12,
+        return_debug: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, dict[str, Any]]:
+        """100% strictly crop-local (<= 2.5 mm) Pillar 1 + Pillar 2 + 1D normal-ray fusion."""
+        ct_t = (
+            ct_crop_DHW.to(self.device, dtype=torch.float32)
+            if isinstance(ct_crop_DHW, torch.Tensor)
+            else torch.from_numpy(np.asarray(ct_crop_DHW, dtype=np.float32)).to(self.device)
+        )
+        S = ct_t.shape[0]
+        assert ct_t.shape == (S, S, S), f"Expected cubic crop, got {ct_t.shape}"
+
+        # 1. Single crop-local surface_m7 + Pillar 2 strictly inside this <= 2.5 mm crop
+        m7 = self._predict_surface_m7(ct_t)
+        p2_zyx = self._predict_p2_inside_crop(
+            ct_t, p2_model, p2_sub_size=p2_sub_size, p2_tta_flips=p2_tta_flips
+        )
+
+        # 2. Pillar 1 + 1D normal-ray fusion (auto-switches to 2x2x2 160^3 octants if kappa < 0.78!)
+        ens_zyx, valid_zyx, p1_zyx, dbg = self._run_with_adaptive_octants(
+            ct_t,
+            m7,
+            p2_zyx,
+            origin_zyx=origin_zyx,
+            umbilicus_zyx=umbilicus_zyx,
             base_w1=base_w1,
             hole_w1=hole_w1,
             valley_w1=valley_w1,
             valley_damp=valley_damp,
-            voronoi_power=self.cfg.voronoi_power,
         )
-
-        # 4. Exact unwarp & inverse-rotate back to original (Z, Y, X)
-        ens_rzt = _unwarp_along_r_gpu(ens_flat, h_ZT) if h_ZT is not None else ens_flat
-        ens_zyx = _rotate_volume_gpu(ens_rzt, rot_33, inverse=True).clamp(0.0, 1.0)
         out_np = ens_zyx.cpu().numpy()
 
         if return_debug:
-            p1_rzt = _unwarp_along_r_gpu(p1_flat, h_ZT) if h_ZT is not None else p1_flat
-            p1_zyx = _rotate_volume_gpu(p1_rzt, rot_33, inverse=True).clamp(0.0, 1.0)
-            dbg: dict[str, Any] = {
-                "e0_zyx": [round(float(x), 3) for x in e0_zyx],
-                "has_sign_prior": bool(has_sign_prior),
-                "h_span": 0.0 if h_ZT is None else round(float(h_ZT.max().item() - h_ZT.min().item()), 2),
-                "d_ct": round(d_ct, 2),
-                "n_pk": n_pk,
-                "e_fwd": round(e_fwd, 1),
-                "e_rev": round(e_rev, 1),
-                "picked": picked_label,
-                "max_prob": round(float(out_np.max()), 4),
-                "valid_zyx": valid_zyx.cpu().numpy(),
-                "p1_zyx": p1_zyx.cpu().numpy(),
-                "p2_zyx": p2_zyx.cpu().numpy(),
-            }
+            dbg["max_prob"] = round(float(out_np.max()), 4)
+            dbg["valid_zyx"] = valid_zyx.cpu().numpy()
+            dbg["p1_zyx"] = p1_zyx.cpu().numpy()
+            dbg["p2_zyx"] = p2_zyx.cpu().numpy()
             return out_np, dbg
         return out_np
 
@@ -1006,10 +1434,7 @@ class RectoLift3DEngine:
         *,
         min_sheet_sep: int = 8,
     ) -> list[dict[str, Any]]:
-        """Extract flattened 2D micro-sheet ink maps + CT slices directly from a 256^3 crop.
-
-        Ideal for First Letters scouting & visual inspection of any scroll without a mesh!
-        """
+        """Extract flattened 2D micro-sheet ink maps + CT slices directly from a 256^3 crop."""
         ct_t = (
             ct_crop_DHW.to(self.device, dtype=torch.float32)
             if isinstance(ct_crop_DHW, torch.Tensor)
@@ -1033,10 +1458,11 @@ class RectoLift3DEngine:
             ct_flat = _warp_along_r_gpu(ct_rzt, h_ZT)
             m7_flat = _warp_along_r_gpu(m7_rzt, h_ZT)
             bounds_flat = _warp_along_r_gpu(in_bounds_rzt.float(), h_ZT) > 0.99
+            h_fields = _precompute_ortho_ray_fields(h_ZT) if self.cfg.orthogonal_ray_sampling else None
         else:
+            h_fields = None
             ct_flat, m7_flat, bounds_flat = ct_rzt, m7_rzt, in_bounds_rzt
 
-        # Find distinct sheet planes along R where mean(m7_flat) peaks locally!
         r_prof = (m7_flat * bounds_flat).sum(dim=(1, 2)) / bounds_flat.sum(dim=(1, 2)).clamp_min(1.0)
         r_np = r_prof.cpu().numpy()
         peaks: list[int] = []
@@ -1049,12 +1475,18 @@ class RectoLift3DEngine:
         if not peaks:
             peaks = list(range(24, S - 24, 14))
 
-        # Run both directions on the peak sheet slices (tiny batch -> <0.3s!)
-        pf = self._run_dense_sweep(ct_flat, bounds_flat, peaks, rev=False)
-        pr = self._run_dense_sweep(ct_flat, bounds_flat, peaks, rev=True)
+        pf = self._run_dense_sweep(
+            ct_flat, bounds_flat, peaks, rev=False,
+            ct_rzt=ct_rzt, in_bounds_rzt=in_bounds_rzt, h_fields=h_fields,
+        )
+        pr = self._run_dense_sweep(
+            ct_flat, bounds_flat, peaks, rev=True,
+            ct_rzt=ct_rzt, in_bounds_rzt=in_bounds_rzt, h_fields=h_fields,
+        )
+        probe_th = 0.22 if self.cfg.desmooth_readers else 0.38
         pm = (m7_flat[peaks] > 0.10) & bounds_flat[peaks]
-        e_fwd = float((F.relu(pf - 0.38).square() * pm).sum().item())
-        e_rev = float((F.relu(pr - 0.38).square() * pm).sum().item())
+        e_fwd = float((F.relu(pf - probe_th).square() * pm).sum().item())
+        e_rev = float((F.relu(pr - probe_th).square() * pm).sum().item())
         picked_rev = e_rev > e_fwd
         probs = (pr if picked_rev else pf).cpu().numpy()
         ct_mid = ct_flat[peaks].cpu().numpy()
@@ -1122,7 +1554,7 @@ class RectoLift3DEngine:
                     valid_np = dbg.pop("valid_zyx", None)
                     m7_np = dbg.pop("m7_zyx", None)
                     if done == 1 or done % 8 == 0 or done == total:
-                        print(f"  [RectoLift-3D v0.5] crop {done}/{total} @ ({sz},{sy},{sx}) {dbg}", flush=True)
+                        print(f"  [RectoLift-3D v0.9] crop {done}/{total} @ ({sz},{sy},{sx}) {dbg}", flush=True)
                     oz0, oz1 = max(z0, sz), min(z1, sz + S)
                     oy0, oy1 = max(y0, sy), min(y1, sy + S)
                     ox0, ox1 = max(x0, sx), min(x1, sx + S)

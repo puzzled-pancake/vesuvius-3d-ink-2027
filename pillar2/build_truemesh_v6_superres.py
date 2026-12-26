@@ -213,6 +213,8 @@ def extract_superres_segment(
     S = cube_size
     uv_rad = 112
     for idx, (kind, uy, ux, p3) in enumerate(picked):
+        if not np.all(np.isfinite(p3)):
+            continue
         cz, cy, cx = int(round(float(p3[2]))), int(round(float(p3[1]))), int(round(float(p3[0])))
         z0, y0, x0 = cz - S // 2, cy - S // 2, cx - S // 2
         z1, y1, x1 = z0 + S, y0 + S, x0 + S
@@ -227,7 +229,8 @@ def extract_superres_segment(
             continue
 
         raw, _ = read_bbox_with_padding(vol, (z0, y0, x0, z1, y1, x1), fill_value=0)
-        if float((raw == 0).mean()) > 0.02 or float((raw > 25).mean()) < 0.35:
+        max_zero = 0.35 if scroll in ("PHerc0009B", "PHerc0306B", "PHercParis4") else 0.08
+        if float((raw == 0).mean()) > max_zero or float((raw > 25).mean()) < 0.30:
             continue
 
         u0, v0 = max(0, uy - uv_rad), max(0, ux - uv_rad)
@@ -351,7 +354,58 @@ def main() -> None:
     manifest = json.loads(man_path.read_text()) if man_path.exists() else []
 
     jobs = [
-        # 1. PHerc0139 (9.362um / 113keV — EXACT match to 9/13 GP scrolls, NON-RESERVED!)
+        # 1. PHerc0009B (8.640um / 116keV — FIRST-EVER 2.401um SUPER-RES on native 116keV! 100% NON-RESERVED!)
+        {
+            "scroll": "PHerc0009B",
+            "vol_id": "20250521125136",
+            "vol_url": S3 + "PHerc0009B/volumes/20250521125136-8.640um-1.2m-116keV-masked.zarr/",
+            "energy_keV": 116.0,
+            "pixel_size_um": 8.64,
+            "mesh_suffix": "20250521125136-8.64um.tifxyz",
+            "oracle_mode": "superres_2p4",
+            "is_gp_reserved": False,
+            "reserved_z_min": None,
+            "z_min_allow": 200,
+            "z_max_allow": 25000,
+            "max_segs": 20,
+            "max_ink_per_seg": 24,
+            "max_blank_per_seg": 4,
+            "target_total": 360,
+        },
+        # 2. PHerc0306B (8.640um / 116keV — 100% NON-RESERVED First-Letters winner!)
+        {
+            "scroll": "PHerc0306B",
+            "vol_id": "20250521133212",
+            "vol_url": S3 + "PHerc0306B/volumes/20250521133212-8.640um-1.2m-116keV-masked.zarr/",
+            "energy_keV": 116.0,
+            "pixel_size_um": 8.64,
+            "mesh_suffix": "20250521133212-8.64um.tifxyz",
+            "oracle_mode": "argus_r4",
+            "is_gp_reserved": False,
+            "reserved_z_min": None,
+            "z_min_allow": 200,
+            "z_max_allow": 25000,
+            "max_segs": 4,
+            "max_ink_per_seg": 48,
+            "max_blank_per_seg": 8,
+            "target_total": 60,
+        },
+        # 3. PHerc0800 (8.640um / 116keV — STRICTLY legal bottom-2/3 z1 <= 15700 << 16198!)
+        {
+            "scroll": "PHerc0800",
+            "vol_id": "20250521135224",
+            "mesh_suffix": "20250521135224-8.64um.tifxyz",
+            "oracle_mode": "argus_r4",
+            "is_gp_reserved": True,
+            "reserved_z_min": 16198,
+            "z_min_allow": 200,
+            "z_max_allow": 15700,
+            "max_segs": 6,
+            "max_ink_per_seg": 28,
+            "max_blank_per_seg": 6,
+            "target_total": 140,
+        },
+        # 4. PHerc0139 (9.362um / 113keV — EXACT match to 9/13 GP scrolls, NON-RESERVED!)
         {
             "scroll": "PHerc0139",
             "vol_id": "20250728140407",
@@ -366,7 +420,7 @@ def main() -> None:
             "max_blank_per_seg": 5,
             "target_total": 450,
         },
-        # 2. PHerc0814 (9.362um / 113keV — NON-RESERVED!)
+        # 5. PHerc0814 (9.362um / 113keV — NON-RESERVED!)
         {
             "scroll": "PHerc0814",
             "vol_id": "20250804134230",
@@ -381,7 +435,7 @@ def main() -> None:
             "max_blank_per_seg": 3,
             "target_total": 260,
         },
-        # 3. PHerc1447 (8.640um / 116keV — STRICTLY legal bottom-2/3 z1 <= 15700 << 16198!)
+        # 6. PHerc1447 (8.640um / 116keV — STRICTLY legal bottom-2/3 z1 <= 15700 << 16198!)
         {
             "scroll": "PHerc1447",
             "vol_id": "20250521151220",
@@ -396,7 +450,7 @@ def main() -> None:
             "max_blank_per_seg": 5,
             "target_total": 320,
         },
-        # 4. PHercParis4 (7.91um / 54keV — NON-RESERVED, Grand Prize Greek columns!)
+        # 7. PHercParis4 (7.91um / 54keV — NON-RESERVED, Grand Prize Greek columns!)
         {
             "scroll": "PHercParis4",
             "vol_id": "20230205180739",
@@ -415,10 +469,18 @@ def main() -> None:
 
     for job in jobs:
         sc = job["scroll"]
-        tv = next(v for v in reg[sc]["volumes"] if v["id"] == job["vol_id"])
-        vol = open_volume(tv["url"], 0, cache_dir=cache, cache_max_gb=160)
+        if sc in reg:
+            tv = next(v for v in reg[sc]["volumes"] if v["id"] == job["vol_id"])
+            vol_url = tv["url"]
+            e_kev = float(tv["energy_keV"])
+            px_um = float(tv["pixel_size_um"])
+        else:
+            vol_url = job["vol_url"]
+            e_kev = float(job["energy_keV"])
+            px_um = float(job["pixel_size_um"])
+        vol = open_volume(vol_url, 0, cache_dir=cache, cache_max_gb=160)
         segs = [sp for sp in ls_p(f"{sc}/segments/") if not sp.endswith("/raw/")]
-        print(f"\n=== [{sc}] {tv['energy_keV']}keV {tv['pixel_size_um']}um ({job['oracle_mode']}) | {len(segs)} segs ===", flush=True)
+        print(f"\n=== [{sc}] {e_kev}keV {px_um}um ({job['oracle_mode']}) | {len(segs)} segs ===", flush=True)
         got_sc = sum(1 for r in manifest if r["scroll"] == sc)
         for sp in segs[: job["max_segs"]]:
             if got_sc >= job["target_total"]:
@@ -426,8 +488,8 @@ def main() -> None:
             try:
                 recs = extract_superres_segment(
                     sc,
-                    float(tv["energy_keV"]),
-                    float(tv["pixel_size_um"]),
+                    e_kev,
+                    px_um,
                     vol,
                     sp,
                     job["mesh_suffix"],

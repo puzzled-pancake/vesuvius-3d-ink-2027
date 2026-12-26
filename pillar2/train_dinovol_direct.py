@@ -39,6 +39,7 @@ from pillar2.dinovol_loader import (
     _configure_backbone_for_spatial_shape,
     load_backbone_from_checkpoint,
 )
+from dinovol_2.ops.point_embeddings import sample_grid_points
 from pillar2.model_dinovol_ink3d import normalize_ct_robust_gpu
 try:
     from pillar2.train_dinovol_ink3d import BlindPHerc0343Validator, BlindPHerc0841Validator
@@ -65,11 +66,13 @@ class DinoVolDirect3D(nn.Module):
         unfreeze_stem: bool = False,
         unfreeze_dense_head: bool = True,
         use_dense_res: bool = False,
+        use_trunk_res: bool = False,
         device: str | torch.device = "cpu",
     ) -> None:
         super().__init__()
         self.dinovol_ckpt = str(dinovol_ckpt)
         self.use_dense_res = bool(use_dense_res)
+        self.use_trunk_res = bool(use_trunk_res)
         ld = load_backbone_from_checkpoint(dinovol_ckpt, device=torch.device(device))
         self.backbone = ld.backbone
         self.dense_head = ld.dense_head
@@ -98,11 +101,24 @@ class DinoVolDirect3D(nn.Module):
                 nn.GELU(),
                 nn.Linear(32, 1),
             )
-            # Zero-init final residual layer -> exact Step 0 equivalence to init_ink32_human!
+            # Fixed generator keeps dense_res.0 neuron-aligned across multi-seed runs for Model Soup!
+            g_init = torch.Generator().manual_seed(202700)
+            bound = 1.0 / math.sqrt(dense_dim)
+            with torch.no_grad():
+                self.dense_res[0].weight.uniform_(-bound, bound, generator=g_init)
+                self.dense_res[0].bias.uniform_(-bound, bound, generator=g_init)
             nn.init.zeros_(self.dense_res[2].weight)
             nn.init.zeros_(self.dense_res[2].bias)
         else:
             self.dense_res = None
+
+        if self.use_trunk_res:
+            trunk_dim = int(self.dense_head.ink_proj.in_features)  # 256 (pre-F.normalize!)
+            self.trunk_res = nn.Linear(trunk_dim, 1, bias=True)
+            nn.init.zeros_(self.trunk_res.weight)
+            nn.init.zeros_(self.trunk_res.bias)
+        else:
+            self.trunk_res = None
 
     def set_trainable(
         self,
@@ -137,6 +153,27 @@ class DinoVolDirect3D(nn.Module):
         pz, py, px = self.patch_size
         tok = out["x_norm_patchtokens"].reshape(B, D // pz, H // py, W // px, -1)
         skips = out["embed_skips"]
+        if self.trunk_res is not None:
+            dh = self.dense_head
+            dtype = tok.dtype
+            tokens = sample_grid_points(tok, coords_zyx_BN3, (D, H, W))
+            fpn_pts = dh.fpn_norm(dh._sample_fpn_points(tok, skips, coords_zyx_BN3, (D, H, W)))
+            skip_points = [
+                sample_grid_points(level.permute(0, 2, 3, 4, 1), coords_zyx_BN3, (D, H, W))
+                for level in skips
+            ]
+            skip_parts = [norm(points.to(dtype)) for norm, points in zip(dh.skip_norms, skip_points)]
+            tokens_cast = tokens.to(dtype)
+            trunk = dh.trunk_norm(
+                dh.mlp(torch.cat([tokens_cast, *skip_parts, fpn_pts], dim=-1)) + dh.token_shortcut(tokens_cast)
+            )
+            ink_emb = F.normalize(dh.ink_proj(trunk).float(), dim=-1)
+            logits = self.ink_linear(ink_emb).squeeze(-1)
+            if self.dense_res is not None:
+                dense_emb = F.normalize(dh.obj_proj(trunk).float(), dim=-1)
+                logits = logits + self.dense_res(dense_emb).squeeze(-1)
+            logits = logits + self.trunk_res(trunk.float()).squeeze(-1)
+            return logits
         ro = self.dense_head.forward_points(tok, skips, coords_zyx_BN3, (D, H, W))
         ink_emb = ro["ink"].float()  # [B, N, 32] L2-normalized
         logits = self.ink_linear(ink_emb).squeeze(-1)
@@ -162,7 +199,7 @@ class DinoVolDirect3D(nn.Module):
         dh = self.dense_head
         fpn_grid = dh.fpn_grid(tok, skips)
 
-        dtype = tok.dtype
+        dtype = torch.bfloat16 if tok.is_cuda else tok.dtype
         W0 = dh.mlp[0].weight.to(dtype)
         b0 = dh.mlp[0].bias.to(dtype)
         c_tok = tok.shape[-1]
@@ -173,22 +210,32 @@ class DinoVolDirect3D(nn.Module):
         tok_c = tok.to(dtype)
         h8 = F.linear(tok_c, W_tok, b0).permute(0, 4, 1, 2, 3)
         sc8 = dh.token_shortcut(tok_c).permute(0, 4, 1, 2, 3)
+        del tok_c
 
         s2_n = dh.skip_norms[2](skips[2].permute(0, 2, 3, 4, 1).to(dtype))
         fpn_n = dh.fpn_norm(fpn_grid.to(dtype))
         h4 = (F.linear(s2_n, W_s2) + F.linear(fpn_n, W_fpn)).permute(0, 4, 1, 2, 3)
         h4 = h4 + F.interpolate(h8, size=h4.shape[2:], mode="trilinear", align_corners=False)
+        del s2_n, fpn_n, fpn_grid, h8
 
         s1_n = dh.skip_norms[1](skips[1].permute(0, 2, 3, 4, 1).to(dtype))
         h2 = F.linear(s1_n, W_s1).permute(0, 4, 1, 2, 3)
         h2 = h2 + F.interpolate(h4, size=h2.shape[2:], mode="trilinear", align_corners=False)
         sc2 = F.interpolate(sc8, size=h2.shape[2:], mode="trilinear", align_corners=False)
+        s0_full = skips[0]
+        del s1_n, h4, sc8, skips
 
         D2 = h2.shape[2]
+        if D >= 192:
+            n_slabs = max(n_slabs, D2 // 2)
+        while n_slabs > 1 and (D % n_slabs != 0 or D2 % n_slabs != 0):
+            n_slabs -= 1
         d1_s = D // n_slabs
         d2_s = D2 // n_slabs
         h2_pad = F.pad(h2, (0, 0, 0, 0, 1, 1), mode="replicate")
+        del h2
         sc2_pad = F.pad(sc2, (0, 0, 0, 0, 1, 1), mode="replicate")
+        del sc2
 
         w_lin = self.ink_linear.weight.float()  # [1, 32]
         b_lin = self.ink_linear.bias.float()    # [1]
@@ -197,20 +244,26 @@ class DinoVolDirect3D(nn.Module):
         for k in range(n_slabs):
             h2_k = h2_pad[:, :, k * d2_s : (k + 1) * d2_s + 2]
             sc2_k = sc2_pad[:, :, k * d2_s : (k + 1) * d2_s + 2]
-            s0_k = skips[0][:, :, k * d1_s : (k + 1) * d1_s]
+            s0_k = s0_full[:, :, k * d1_s : (k + 1) * d1_s]
             h1_p = F.interpolate(h2_k, size=(d1_s + 4, H, W), mode="trilinear", align_corners=False)[:, :, 2 : 2 + d1_s]
             sc1_p = F.interpolate(sc2_k, size=(d1_s + 4, H, W), mode="trilinear", align_corners=False)[:, :, 2 : 2 + d1_s]
             s0_p = dh.skip_norms[0](s0_k.permute(0, 2, 3, 4, 1).to(dtype))
             h = h1_p.permute(0, 2, 3, 4, 1) + F.linear(s0_p, W_s0)
+            del h1_p, s0_p
             h = F.gelu(h)
             h = F.gelu(dh.mlp[2](h))
             trunk = dh.trunk_norm(h + sc1_p.permute(0, 2, 3, 4, 1))
+            del h, sc1_p
             ink = F.normalize(dh.ink_proj(trunk).float(), dim=-1)
             logits = F.linear(ink, w_lin, b_lin).squeeze(-1)  # [B, d1_s, H, W]
             if self.dense_res is not None:
                 dense = F.normalize(dh.obj_proj(trunk).float(), dim=-1)
                 logits = logits + self.dense_res(dense).squeeze(-1)
+            if self.trunk_res is not None:
+                logits = logits + self.trunk_res(trunk.float()).squeeze(-1)
+            del trunk, ink
             prob_slabs.append(torch.sigmoid(logits))
+        del h2_pad, sc2_pad, s0_full
         return torch.cat(prob_slabs, dim=1)
 
 
@@ -517,7 +570,7 @@ def evaluate_direct(
         return st
 
     z0_b, y0_b, x0_b = val_obj.bbox[:3]
-    pv = val_obj.pts_xyz[val_obj.valid_mask]
+    pv = val_obj.pts_xyz[getattr(val_obj, "valid_mask", val_obj.eval_mask)]
     sz_pts, sy_pts, sx_pts = pv[:, 2] - z0_b, pv[:, 1] - y0_b, pv[:, 0] - x0_b
 
     for sz in _starts(D):
